@@ -1,4 +1,4 @@
-/* ev backend for kqueue (level-triggered: no EV_CLEAR). */
+/* ev backend for kqueue. */
 #include "ev.h"
 #include "ev_slots.h"
 
@@ -19,19 +19,40 @@ const char *ev_backend(void)
     return "kqueue";
 }
 
-/* Apply the filter changes needed to move fd from interest from to to. */
+int ev_edge_supported(void)
+{
+    return 1;
+}
+
+/* Update the filters to match the new interest set and triggering mode. */
 static int apply(ev_t *ev, int fd, unsigned from, unsigned to)
 {
-    struct kevent ch[2];
+    static const struct {
+        unsigned event;
+        short filter;
+    } filters[] = {{EV_READ, EVFILT_READ}, {EV_WRITE, EVFILT_WRITE}};
+    struct kevent ch[4];
+    unsigned short add = EV_ADD | ((to & EV_EDGE) ? EV_CLEAR : 0);
+    unsigned changed = from ^ to;
     int n = 0;
 
-    if ((from ^ to) & EV_READ) {
-        EV_SET(&ch[n++], (uintptr_t)fd, EVFILT_READ,
-               (to & EV_READ) ? EV_ADD : EV_DELETE, 0, 0, NULL);
+    /* Add new directions before changing existing filters. */
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        if (to & changed & filters[i].event) {
+            EV_SET(&ch[n++], (uintptr_t)fd, filters[i].filter, add, 0, 0, NULL);
+        }
     }
-    if ((from ^ to) & EV_WRITE) {
-        EV_SET(&ch[n++], (uintptr_t)fd, EVFILT_WRITE,
-               (to & EV_WRITE) ? EV_ADD : EV_DELETE, 0, 0, NULL);
+    /* On kqueue, changing EV_CLEAR requires deleting the old filter. */
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        unsigned event = filters[i].event;
+        short filter = filters[i].filter;
+
+        if ((from & event) && (changed & (event | EV_EDGE))) {
+            EV_SET(&ch[n++], (uintptr_t)fd, filter, EV_DELETE, 0, 0, NULL);
+            if (to & event) {
+                EV_SET(&ch[n++], (uintptr_t)fd, filter, add, 0, 0, NULL);
+            }
+        }
     }
     if (n && kevent(ev->kq, ch, n, NULL, 0, NULL) < 0) {
         return -1;
@@ -145,6 +166,9 @@ int ev_wait(ev_t *ev, ev_event_t *out, int max, int timeout_ms)
         if (ev->buf[i].filter == EVFILT_READ ||
             (ev->buf[i].flags & (EV_EOF | EV_ERROR))) {
             events |= EV_READ;
+        }
+        if (ev->buf[i].flags & (EV_EOF | EV_ERROR)) {
+            events |= EV_HUP;
         }
         if (ev->buf[i].filter == EVFILT_WRITE) {
             events |= EV_WRITE;

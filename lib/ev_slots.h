@@ -11,7 +11,7 @@
 
 typedef struct {
     void *udata;
-    unsigned events;
+    unsigned events; /* registered interest and triggering mode */
     int index; /* backend specific (poll: position in pollfd array) */
     int used;
 } ev_slot_t;

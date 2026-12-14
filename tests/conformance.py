@@ -156,6 +156,16 @@ def case_bad_length(ctx):
         expect_closed(sock, 'payload_length 65537')
 
 
+def case_truncated_payload(ctx):
+    partial = message(32, 1)[:HDR.size + 8]
+    with connect(*ctx) as sock:
+        # The final bytes and EOF can arrive in the same readiness event.
+        sock.sendall(partial)
+        sock.shutdown(socket.SHUT_WR)
+        if sock.recv(1):
+            raise Failure('truncated payload: server replied instead of closing')
+
+
 def case_still_serving(ctx):
     case_ready(ctx)
 
@@ -169,6 +179,7 @@ CASES = [
     ('concurrent', case_concurrent),
     ('bad_magic', case_bad_magic),
     ('bad_length', case_bad_length),
+    ('truncated_payload', case_truncated_payload),
     ('still_serving', case_still_serving),
 ]
 
