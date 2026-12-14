@@ -713,6 +713,10 @@ def cmd_run(args):
         env['seed'] = args.seed
         notes = target_notes()
         env['notes'] = {t: notes.get(t, '') for t in {v[0] for v in variants}}
+        # Pinned dependencies a target fetched (doc/targets.md, fetch.sh).
+        env['target_deps'] = {
+            t: read_first(os.path.join(ROOT, 'targets', t, 'deps', '.revision'))
+            for t in {v[0] for v in variants}}
         runs.write(json.dumps(env) + '\n')
         index = 0
         for rep in range(args.repeat):

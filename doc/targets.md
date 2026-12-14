@@ -16,6 +16,8 @@ target name:
   runner includes this text in results.
 - `<name>_BUILD`: build products that `make build` must create (may be
   empty).
+- `<name>_DEPS`: files that `make setup` must create, usually the
+  `targets/<name>/deps/.revision` stamp written by `fetch.sh` (may be empty).
 
 The top-level Makefile includes every `config.mk`, so build rules for the
 products in `<name>_BUILD` are written there as ordinary make rules; they may
@@ -37,9 +39,13 @@ neither built nor run.
 - `check`: verify that required system dependencies are available.
 - `install`: install the required system dependencies.
 
-`fetch.sh`, when present, downloads pinned dependency revisions. It records the
-resolved revisions in `deps/.revision` and skips fetching when that file already
-matches the requested revisions. The `deps/` directory is not tracked by Git.
+`fetch.sh`, when present, downloads pinned dependency revisions into
+`targets/<name>/deps/`. It records the resolved revisions in
+`targets/<name>/deps/.revision`, which the runner copies into the results, and
+skips fetching when that file already matches the requested revisions. The
+target's `config.mk` names the stamp in `<name>_DEPS` and gives the rule that
+runs `fetch.sh`, so that `make setup` fetches it. The `deps/` directory is not
+tracked by Git.
 
 ## Running a target
 
