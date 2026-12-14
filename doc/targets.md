@@ -60,6 +60,15 @@ the main process's CPU time is counted.
 The runner also sets `NETBENCH_RECV_SIZE`, described under request handling.
 A target uses 16384 when it is unset.
 
+The runner sets `NETBENCH_WORKERS` to the number of workers the target must
+handle connections with, an integer from 1; a target uses 1 when it is unset.
+A worker is a thread or process that runs the server's handling of
+connections. A thread or process that only accepts connections and passes
+them on is not a worker, and neither are a runtime's own threads, such as a
+garbage collector's. How connections are spread over the workers is up to the
+target and is part of what is measured. A target that cannot run the requested
+number of workers exits with status 2 at startup.
+
 The runner declares a target ready only after it connects and completes one
 protocol round trip with a zero-byte payload and one with a one-byte payload. If
 readiness is not established within ten seconds, the runner aborts that target.
@@ -94,7 +103,7 @@ is measured.
 
 Unless declared in `<name>_NOTES`, every target must:
 
-- use exactly one worker or thread to handle connections;
+- handle connections with exactly `NETBENCH_WORKERS` workers;
 - enable `TCP_NODELAY` on accepted sockets;
 - retain the default socket buffer sizes;
 - use the runtime's ordinary socket API; and
@@ -108,8 +117,10 @@ Every deviation from these rules must be stated in `<name>_NOTES`.
 `make check` starts every variant of every target through `run.sh`, waits for
 readiness, runs the protocol conformance cases in `tests/conformance.py`,
 confirms that the server process replaced `run.sh`, stops it with `SIGTERM`
-and checks that it exits with status 0 in time. For `control` targets it also
-requires the statistics line described below.
+and checks that it exits with status 0 in time, with one worker and again with
+two. For `control` targets it also requires the statistics line described
+below, and it checks the per-worker statistics of any target that reports
+them.
 
 ## Optional statistics
 
@@ -121,5 +132,20 @@ error as it exits:
 {"netbench_stats":1,"connections":N,"messages":N,"bytes_in":N,"bytes_out":N}
 ```
 
-Reference servers implement these statistics. The runner compares their counts
-with the generator counts.
+A target may add a `workers` key: an array with one object per worker, in
+worker order, each with the connections queued for the worker, those it took
+from its queue, those it closed while running, and the messages it handled:
+
+```json
+"workers":[{"enqueued":N,"dequeued":N,"closed":N,"messages":N}]
+```
+
+The array has `NETBENCH_WORKERS` entries, `enqueued` equals `dequeued` in
+each, `closed` is at most `dequeued`, and the `messages` sum to the total.
+A target whose workers take connections without a queue, for example from a
+shared listening socket, counts each connection it accepts as both queued and
+taken.
+
+Reference servers implement these statistics, including `workers`. The runner
+compares their counts with the generator counts and reports how evenly the
+messages were spread over the workers.
