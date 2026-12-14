@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import conformance  # noqa: E402
 
 NBGEN = os.path.join(ROOT, 'build', 'generator', 'nbgen')
-SCHEMA = 1
+SCHEMA = 2
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
@@ -172,6 +172,11 @@ def parse_cgroup_stat(text):
                 'total_s': int(values['usage_usec']) / 1e6}
     except (KeyError, ValueError):
         return None
+
+
+def cgroup_cpu_ok(path):
+    stat = read_first(os.path.join(path, 'cpu.stat'))
+    return parse_cgroup_stat(stat or '') is not None
 
 
 def own_cgroup():
@@ -486,8 +491,14 @@ def run_cell(cell, args, outdir, index):
         'gen_busy_poll': not args.no_busy_poll,
         'valid': False, 'invalid_reasons': [],
     }
+    cgroup = make_cgroup(args.cgroup_parent, index)
+    # A cgroup v1 directory can be created and joined, but lacks the cgroup
+    # v2 counters that the CPU time is read from.
+    if cgroup is not None and not cgroup_cpu_ok(cgroup):
+        remove_cgroup(cgroup)
+        cgroup = None
     server, cgroup = start_server(pinned([run_sh, variant], args.server_cpu),
-                                  env, make_cgroup(args.cgroup_parent, index))
+                                  env, cgroup)
     stderr = StderrReader(server.stderr)
     stderr.start()
     # nbgen reads the server's CPU counters itself at the window's edges, so
@@ -554,6 +565,9 @@ def run_cell(cell, args, outdir, index):
 
         record['server_cpu_measure'] = cpu_delta(
             samples.get('measure_start'), samples.get('measure_end'))
+        if (sys.platform.startswith('linux')
+                and record['server_cpu_measure'] is None):
+            record['invalid_reasons'].append('cpu_missing')
         record['server_peak_rss_kib'] = proc_peak_rss_kib(server.pid)
         record['worker_cpus'] = (metadata or {}).get('worker_cpus')
         record['connection_messages'] = summary.get('connection_messages')
@@ -757,10 +771,30 @@ def cmd_report(args):
         key = (r['target'], r['variant'], r['mode'], r['size'], r['conns'])
         groups.setdefault(key, []).append(r)
 
+    source_labels = {
+        'cgroup': 'cgroup v2 cpu.stat',
+        'proc': '/proc in clock ticks (coarse)',
+        None: 'not available',
+    }
+    sources = set()
+    for r in cells:
+        if not r['valid']:
+            continue
+        source = r.get('cpu_source')
+        # Schema 1 results carry CPU times without recording their source.
+        if (source is None and r.get('schema', 1) == 1
+                and r.get('server_cpu_measure') is not None):
+            sources.add('unknown (schema 1 result)')
+        else:
+            sources.add(source_labels.get(source, str(source)))
+    if len(sources) > 1:
+        cpu_source = 'mixed sources: %s' % ', '.join(sorted(sources))
+    else:
+        cpu_source = next(iter(sources), 'not available')
+
     host = env.get('host', {})
     print('# netbench results\n')
     revision = env.get('netbench') or {}
-    sources = {r.get('cpu_source') for r in cells if r['valid']}
     print('- host: %s %s %s, %s (%s CPUs)'
           % (host.get('sysname'), host.get('release'), host.get('machine'),
              env.get('cpu_model') or 'unknown CPU', env.get('cpu_count')))
@@ -769,11 +803,7 @@ def cmd_report(args):
                                 if revision.get('dirty') else ''))
     print('- pinning: %s' % ('taskset' if env.get('pinning') else
                              'none (values are indicative only)'))
-    print('- server CPU time: %s' % (
-        'cgroup v2 cpu.stat' if sources == {'cgroup'} else
-        '/proc in clock ticks (coarse)' if sources == {'proc'} else
-        'not available' if sources <= {None} else
-        'mixed sources: %s' % ', '.join(sorted(str(x) for x in sources))))
+    print('- server CPU time: %s' % cpu_source)
     run_args = env.get('args', {})
     print('- repetitions: %s, warmup %ss, duration %ss, read size %s, '
           'up to %s generator threads, one per connection at most, '
