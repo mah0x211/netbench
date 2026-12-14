@@ -57,14 +57,16 @@ check: build
 	@for t in $(TEST_BINARIES); do $$t || exit 1; done
 	$(PYTHON) tests/selftest_conformance.py
 	$(PYTHON) tests/check_targets.py $(TARGET_VARIANTS)
+	@$(MAKE) -s --no-print-directory notes >/dev/null
 	$(PYTHON) tests/check_generator.py $(NBGEN) c-ref $(firstword $(c-ref_VARIANTS))
 
 list:
 	@for tv in $(TARGET_VARIANTS); do printf '%s\n' "$$tv"; done
 
 # One line per active target: name, a tab, then its <name>_NOTES.
+# Notes are free text: quote them for the shell, single quotes included.
 notes:
-	@$(foreach t,$(NB_ACTIVE),printf '%s\t%s\n' '$(t)' '$($(t)_NOTES)';)
+	@$(foreach t,$(NB_ACTIVE),printf '%s\t%s\n' '$(t)' '$(subst ','\'',$($(t)_NOTES))';)
 
 $(BUILD_DIR)/lib/%.o: lib/%.c $(LIB_HEADERS)
 	@mkdir -p $(@D)
