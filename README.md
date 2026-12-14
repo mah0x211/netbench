@@ -45,6 +45,11 @@ for the options. Results go to `results/<timestamp>/runs.ndjson`, with the raw
   a slow response delays the next request, so latencies describe the server at
   the load it sustains, not at a fixed offered rate.
 
+Targets behave like request/response application servers: they read at most
+16 KiB at a time (`--recv-size`), handle one message at a time and write each
+response with one write call. [doc/targets.md](doc/targets.md) gives the exact
+rules.
+
 Only responses completed inside the measurement window are counted. Every
 response is checked against its request.
 

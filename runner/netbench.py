@@ -183,12 +183,12 @@ def run_cell(cell, args, outdir, index):
     host = args.host
     port = free_port(host)
     env = dict(os.environ, NETBENCH_HOST=host, NETBENCH_PORT=str(port),
-               NETBENCH_STATS='1')
+               NETBENCH_STATS='1', NETBENCH_RECV_SIZE=str(args.recv_size))
     run_sh = os.path.join(ROOT, 'targets', target, 'run.sh')
     record = {
         'type': 'cell', 'schema': SCHEMA, 'index': index, 'repeat': rep,
         'target': target, 'variant': variant, 'role': role, 'mode': mode,
-        'size': size, 'conns': conns,
+        'size': size, 'conns': conns, 'recv_size': args.recv_size,
         'server_cpu': args.server_cpu, 'gen_cpu': args.gen_cpu,
         'valid': False, 'invalid_reasons': [],
     }
@@ -430,6 +430,13 @@ def int_list(text):
     return [int(x) for x in text.split(',') if x]
 
 
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be at least 1: %r' % text)
+    return value
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest='command', required=True)
@@ -447,6 +454,9 @@ def main(argv=None):
     run.add_argument('--repeat', type=int, default=5)
     run.add_argument('--warmup', type=float, default=10)
     run.add_argument('--duration', type=float, default=30)
+    run.add_argument('--recv-size', type=positive_int, default=16384,
+                     help='largest read a target may request at once '
+                          '(NETBENCH_RECV_SIZE)')
     run.add_argument('--validate', choices=['full', 'header'], default='full')
     run.add_argument('--server-cpu', type=int, default=None)
     run.add_argument('--gen-cpu', type=int, default=None)
