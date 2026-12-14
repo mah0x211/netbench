@@ -84,10 +84,10 @@ $(BUILD_DIR)/deps/hdr_histogram.o: $(HDR_STAMP)
 
 $(BUILD_DIR)/generator/%.o: generator/%.c $(wildcard generator/*.h) $(LIB_HEADERS) $(HDR_STAMP)
 	@mkdir -p $(@D)
-	$(NB_COMPILE) -I$(HDR_DIR)/include -c $< -o $@
+	$(NB_COMPILE) -pthread -I$(HDR_DIR)/include -c $< -o $@
 
 $(NBGEN): $(NBGEN_OBJECTS) $(BUILD_DIR)/lib/nbp.o $(BUILD_DIR)/lib/ev_$(NB_GEN_BACKEND).o $(BUILD_DIR)/deps/hdr_histogram.o
-	$(NB_COMPILE) $(LDFLAGS) $^ $(LDLIBS) -lm -o $@
+	$(NB_COMPILE) -pthread $(LDFLAGS) $^ $(LDLIBS) -lm -o $@
 
 clean:
 	$(RM) -r $(BUILD_DIR)

@@ -4,7 +4,6 @@
 
 #include <errno.h>
 #include <getopt.h>
-#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -12,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 static void
 usage(FILE *stream)
@@ -22,7 +22,8 @@ usage(FILE *stream)
         "             [--window BYTES] [--warmup SEC] [--duration SEC]\n"
         "             [--interval SEC] [--timeout SEC] "
         "[--validate full|header]\n"
-        "             [--label TEXT] [--out FILE]\n");
+        "             [--threads N] [--no-busy-poll] [--label TEXT] [--out FILE]\n"
+        "             [--cpu-file PATH]\n");
 }
 
 static int
@@ -74,14 +75,17 @@ parse_arguments(int argc, char **argv, config_t *config)
         OPT_MODE,
         OPT_SIZE,
         OPT_CONNS,
+        OPT_THREADS,
         OPT_WINDOW,
         OPT_WARMUP,
         OPT_DURATION,
         OPT_INTERVAL,
         OPT_TIMEOUT,
         OPT_VALIDATE,
+        OPT_NO_BUSY_POLL,
         OPT_LABEL,
-        OPT_OUT
+        OPT_OUT,
+        OPT_CPU_FILE
     };
     static const struct option options[] = {
         {"host", required_argument, NULL, OPT_HOST},
@@ -89,14 +93,17 @@ parse_arguments(int argc, char **argv, config_t *config)
         {"mode", required_argument, NULL, OPT_MODE},
         {"size", required_argument, NULL, OPT_SIZE},
         {"conns", required_argument, NULL, OPT_CONNS},
+        {"threads", required_argument, NULL, OPT_THREADS},
         {"window", required_argument, NULL, OPT_WINDOW},
         {"warmup", required_argument, NULL, OPT_WARMUP},
         {"duration", required_argument, NULL, OPT_DURATION},
         {"interval", required_argument, NULL, OPT_INTERVAL},
         {"timeout", required_argument, NULL, OPT_TIMEOUT},
         {"validate", required_argument, NULL, OPT_VALIDATE},
+        {"no-busy-poll", no_argument, NULL, OPT_NO_BUSY_POLL},
         {"label", required_argument, NULL, OPT_LABEL},
         {"out", required_argument, NULL, OPT_OUT},
+        {"cpu-file", required_argument, NULL, OPT_CPU_FILE},
         {NULL, 0, NULL, 0}
     };
     bool port_set = false;
@@ -109,11 +116,13 @@ parse_arguments(int argc, char **argv, config_t *config)
     *config = (config_t){
         .host = "127.0.0.1",
         .connections = 1,
+        .threads = 1,
         .warmup_s = 10.0,
         .duration_s = 30.0,
         .interval_s = 1.0,
         .timeout_s = 10.0,
-        .validate = VALIDATE_HEADER
+        .validate = VALIDATE_HEADER,
+        .busy_poll = true
     };
 
     opterr = 0;
@@ -155,6 +164,12 @@ parse_arguments(int argc, char **argv, config_t *config)
             }
             config->connections = (uint32_t)parsed;
             break;
+        case OPT_THREADS:
+            if (parse_u64(optarg, 1, NBGEN_MAX_THREADS, &parsed) != 0) {
+                return -1;
+            }
+            config->threads = (uint32_t)parsed;
+            break;
         case OPT_WINDOW:
             if (parse_u64(optarg, 1, UINT64_MAX, &config->window) != 0) {
                 return -1;
@@ -190,6 +205,9 @@ parse_arguments(int argc, char **argv, config_t *config)
                 return -1;
             }
             break;
+        case OPT_NO_BUSY_POLL:
+            config->busy_poll = false;
+            break;
         case OPT_LABEL:
             config->label = optarg;
             break;
@@ -198,6 +216,9 @@ parse_arguments(int argc, char **argv, config_t *config)
                 return -1;
             }
             config->out_path = optarg;
+            break;
+        case OPT_CPU_FILE:
+            config->cpu_file_path = optarg;
             break;
         default:
             return -1;
@@ -214,8 +235,11 @@ parse_arguments(int argc, char **argv, config_t *config)
             config->window = 65536;
         }
     }
-    if (config->mode == MODE_STREAM && config->window < parsed) {
-        return -1;
+    if (config->mode == MODE_STREAM) {
+        if (config->window < parsed) {
+            return -1;
+        }
+        config->connections = 1;
     }
     return 0;
 }
@@ -264,38 +288,56 @@ validate_name(validate_mode_t validate)
     return validate == VALIDATE_FULL ? "full" : "header";
 }
 
+static void
+fail(run_t *run, run_phase_t phase, error_kind_t kind, const char *format,
+     va_list arguments)
+{
+    if (atomic_exchange_explicit(&run->fatal, true, memory_order_relaxed)) {
+        return;
+    }
+    run->errors[kind]++;
+    run->fatal_phase = phase;
+    (void)vsnprintf(run->fatal_message, sizeof(run->fatal_message), format,
+                    arguments);
+
+    /* A single byte left in the pipe wakes every event loop. The coordinator
+     * reads the winning error only after joining all started workers. */
+    if (run->abort_pipe[1] >= 0) {
+        ssize_t written;
+
+        do {
+            written = write(run->abort_pipe[1], "!", 1);
+        } while (written < 0 && errno == EINTR);
+    }
+    (void)pthread_mutex_lock(&run->mutex);
+    (void)pthread_cond_broadcast(&run->phase_changed);
+    (void)pthread_mutex_unlock(&run->mutex);
+}
+
 void
-app_fail(app_t *app, error_kind_t kind, const char *format, ...)
+run_fail(run_t *run, error_kind_t kind, const char *format, ...)
 {
     va_list arguments;
 
-    if (app->fatal) {
-        return;
-    }
-    switch (kind) {
-    case ERROR_CONNECT:
-        app->connect_errors++;
-        break;
-    case ERROR_IO:
-        app->io_errors++;
-        break;
-    case ERROR_PROTOCOL:
-        app->protocol_errors++;
-        break;
-    }
     va_start(arguments, format);
-    (void)vsnprintf(app->fatal_message, sizeof(app->fatal_message), format,
-                    arguments);
+    fail(run, run->phase, kind, format, arguments);
     va_end(arguments);
-    app->fatal = true;
-    report_error(app, phase_name(app->phase), app->fatal_message);
-    (void)fflush(app->out);
+}
+
+void
+worker_fail(worker_t *worker, error_kind_t kind, const char *format, ...)
+{
+    va_list arguments;
+
+    va_start(arguments, format);
+    fail(worker->run, worker->phase, kind, format, arguments);
+    va_end(arguments);
 }
 
 static uint64_t
 seconds_to_ns(double seconds)
 {
-    long double nanoseconds = (long double)seconds * 1000000000.0L;
+    long double nanoseconds = roundl((long double)seconds * 1000000000.0L);
 
     if (nanoseconds >= (long double)UINT64_MAX) {
         return UINT64_MAX;
@@ -303,443 +345,214 @@ seconds_to_ns(double seconds)
     return (uint64_t)nanoseconds;
 }
 
-static uint64_t
-deadline_after(uint64_t start, double seconds)
+uint64_t
+add_ns(uint64_t start, uint64_t delta)
 {
-    uint64_t delta = seconds_to_ns(seconds);
-
     if (UINT64_MAX - start < delta) {
         return UINT64_MAX;
     }
     return start + delta;
 }
 
-static void
-clear_interval(app_t *app)
+static bool
+flush_output(run_t *run)
 {
-    app->interval = (counters_t){0};
-    if (app->interval_latency != NULL) {
-        hdr_reset(app->interval_latency);
+    if (fflush(run->out) != 0) {
+        run_fail(run, ERROR_IO, "flushing output: %s", strerror(errno));
+        return false;
     }
+    return !run_failed(run);
+}
+
+static bool
+wait_for_workers(run_t *run)
+{
+    (void)pthread_mutex_lock(&run->mutex);
+    while (run->workers_ready < run->thread_count && !run_failed(run)) {
+        (void)pthread_cond_wait(&run->phase_changed, &run->mutex);
+    }
+    (void)pthread_mutex_unlock(&run->mutex);
+    return !run_failed(run);
 }
 
 static void
-flush_output(app_t *app)
+release_workers(run_t *run, run_phase_t phase)
 {
-    if (!app->fatal && fflush(app->out) != 0) {
-        app_fail(app, ERROR_IO, "flushing output: %s", strerror(errno));
-    }
+    run->phase = phase;
+    (void)pthread_mutex_lock(&run->mutex);
+    run->workers_ready = 0;
+    run->barrier_phase = phase;
+    (void)pthread_cond_broadcast(&run->phase_changed);
+    (void)pthread_mutex_unlock(&run->mutex);
 }
 
-static void
-emit_elapsed_intervals(app_t *app, uint64_t now_ns)
-{
-    while (!app->fatal && app->next_interval_ns < app->measurement_end_ns &&
-           now_ns >= app->next_interval_ns) {
-        double elapsed = (double)(app->next_interval_ns -
-                                  app->measurement_start_ns) / 1000000000.0;
-
-        report_interval(app, elapsed);
-        clear_interval(app);
-        flush_output(app);
-        app->next_interval_ns = deadline_after(app->next_interval_ns,
-                                               app->config.interval_s);
-    }
-}
-
-void
-app_response_completed(app_t *app, connection_t *connection,
-                       const pending_request_t *request,
-                       uint64_t completed_ns)
-{
-    (void)connection;
-    app->last_progress_ns = completed_ns;
-    app->run_totals.bytes_in += app->message_size;
-    if (app->phase != PHASE_MEASURE) {
-        return;
-    }
-    emit_elapsed_intervals(app, completed_ns);
-    if (completed_ns >= app->measurement_end_ns || app->fatal) {
-        return;
-    }
-
-    /*
-     * Counting is completion based: a response contributes its request and
-     * response wire bytes only when the full response completes inside the
-     * measurement window. Requests completed during drain are not counted.
-     */
-    app->total.messages++;
-    app->total.bytes_out += app->message_size;
-    app->total.bytes_in += app->message_size;
-    app->interval.messages++;
-    app->interval.bytes_out += app->message_size;
-    app->interval.bytes_in += app->message_size;
-
-    if (app->config.mode == MODE_RR) {
-        uint64_t latency_ns;
-
-        if (request->start_ns == 0 || completed_ns < request->start_ns) {
-            app_fail(app, ERROR_IO, "invalid request latency timestamp");
-            return;
-        }
-        latency_ns = completed_ns - request->start_ns;
-        if (latency_ns > (uint64_t)NBGEN_HISTOGRAM_MAX_NS) {
-            latency_ns = (uint64_t)NBGEN_HISTOGRAM_MAX_NS;
-        }
-        (void)hdr_record_value_capped(app->latency, (int64_t)latency_ns);
-        (void)hdr_record_value_capped(app->interval_latency,
-                                      (int64_t)latency_ns);
-    }
-}
-
-static void
-refresh_all_connections(app_t *app)
-{
-    uint32_t i;
-
-    for (i = 0; i < app->config.connections && !app->fatal; i++) {
-        connection_update_interest(&app->connections[i]);
-    }
-}
-
-static void
-begin_preflight(app_t *app, uint64_t now_ns)
+static bool
+write_metadata(run_t *run)
 {
     int send_buffer;
     int receive_buffer;
     socklen_t length;
-    int fd = app->connections[0].fd;
+    int fd = run->workers[0]->connections[0].fd;
 
     length = sizeof(send_buffer);
     if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, &length) != 0) {
-        app_fail(app, ERROR_IO, "getsockopt(SO_SNDBUF): %s",
-                 strerror(errno));
-        return;
+        run_fail(run, ERROR_IO, "getsockopt(SO_SNDBUF): %s", strerror(errno));
+        return false;
     }
     length = sizeof(receive_buffer);
     if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, &length) != 0) {
-        app_fail(app, ERROR_IO, "getsockopt(SO_RCVBUF): %s",
-                 strerror(errno));
-        return;
+        run_fail(run, ERROR_IO, "getsockopt(SO_RCVBUF): %s", strerror(errno));
+        return false;
     }
-    report_metadata(app, send_buffer, receive_buffer);
-    flush_output(app);
-    if (app->fatal) {
-        return;
-    }
-    app->phase = PHASE_PREFLIGHT;
-    app->phase_start_ns = now_ns;
-    refresh_all_connections(app);
+    report_metadata(run, send_buffer, receive_buffer);
+    return flush_output(run);
 }
 
 static void
-begin_warmup(app_t *app, uint64_t now_ns)
+coordinate_run(run_t *run)
 {
-    flush_output(app);
-    app->phase = PHASE_WARMUP;
-    app->phase_start_ns = now_ns;
-    refresh_all_connections(app);
-}
-
-static void
-begin_measurement(app_t *app)
-{
-    uint64_t transition_ns;
-
-    app->total = (counters_t){0};
-    app->eagain_writes = 0;
-    clear_interval(app);
-    if (app->latency != NULL) {
-        hdr_reset(app->latency);
+    if (!wait_for_workers(run) || !write_metadata(run)) {
+        return;
     }
-    if (getrusage(RUSAGE_SELF, &app->cpu_start) != 0) {
-        app_fail(app, ERROR_IO, "getrusage at measurement start: %s",
-                 strerror(errno));
+    release_workers(run, PHASE_PREFLIGHT);
+    if (!wait_for_workers(run)) {
         return;
     }
 
-    transition_ns = monotonic_ns();
-    app->phase = PHASE_MEASURE;
-    app->phase_start_ns = transition_ns;
-    app->measurement_start_ns = transition_ns;
-    app->measurement_end_ns = deadline_after(transition_ns,
-                                              app->config.duration_s);
-    app->next_interval_ns = deadline_after(transition_ns,
-                                           app->config.interval_s);
-    report_phase(app, "measure_start", transition_ns);
-    flush_output(app);
-    if (app->fatal) {
-        return;
-    }
-    refresh_all_connections(app);
+    run->warmup_start_ns = monotonic_ns();
+    run->measurement_start_ns = add_ns(run->warmup_start_ns,
+                                       seconds_to_ns(run->config.warmup_s));
+    run->measurement_end_ns = add_ns(run->measurement_start_ns,
+                                     run->duration_ns);
+    run->drain_deadline_ns = add_ns(run->measurement_end_ns,
+                                   UINT64_C(5000000000));
+    /* Worker 0 now owns phase output until the coordinator joins all workers. */
+    release_workers(run, PHASE_WARMUP);
 }
 
-static void
-end_measurement(app_t *app)
+static uint32_t
+start_workers(run_t *run)
 {
-    uint64_t transition_ns;
     uint32_t i;
 
-    if (getrusage(RUSAGE_SELF, &app->cpu_end) != 0) {
-        app_fail(app, ERROR_IO, "getrusage at measurement end: %s",
-                 strerror(errno));
-        return;
-    }
-
-    transition_ns = monotonic_ns();
-    app->phase = PHASE_DRAIN;
-    app->phase_start_ns = transition_ns;
-    app->drain_deadline_ns = deadline_after(transition_ns, 5.0);
-    report_phase(app, "measure_end", transition_ns);
-    flush_output(app);
-    if (app->fatal) {
-        return;
-    }
-
-    emit_elapsed_intervals(app, transition_ns);
-    report_interval(app, app->config.duration_s);
-    clear_interval(app);
-    flush_output(app);
-    for (i = 0; i < app->config.connections && !app->fatal; i++) {
-        connection_stop_issuing(&app->connections[i]);
-    }
-}
-
-static void
-finish_run(app_t *app)
-{
-    app->phase = PHASE_DONE;
-    report_summary(app);
-    flush_output(app);
-}
-
-static void
-advance_phase(app_t *app, uint64_t now_ns)
-{
-    bool again = true;
-
-    while (again && !app->fatal) {
-        again = false;
-        switch (app->phase) {
-        case PHASE_CONNECT:
-            if (app->connected_count == app->config.connections) {
-                begin_preflight(app, now_ns);
-                again = true;
-            }
-            break;
-        case PHASE_PREFLIGHT:
-            if (connections_preflight_complete(app)) {
-                begin_warmup(app, now_ns);
-                again = true;
-            }
-            break;
-        case PHASE_WARMUP:
-            if (now_ns >= deadline_after(app->phase_start_ns,
-                                         app->config.warmup_s)) {
-                begin_measurement(app);
-                again = true;
-            }
-            break;
-        case PHASE_MEASURE:
-            if (now_ns >= app->measurement_end_ns) {
-                end_measurement(app);
-                again = true;
-            } else {
-                emit_elapsed_intervals(app, now_ns);
-            }
-            break;
-        case PHASE_DRAIN:
-            if (connections_drained(app)) {
-                finish_run(app);
-            } else if (now_ns >= app->drain_deadline_ns) {
-                app_fail(app, ERROR_IO,
-                         "outstanding responses did not drain within 5 seconds");
-            }
-            break;
-        case PHASE_DONE:
-            break;
-        }
-    }
-}
-
-static int
-wait_timeout_ms(const app_t *app, uint64_t now_ns)
-{
-    uint64_t deadline;
-    uint64_t delta;
-    uint64_t milliseconds;
-
-    switch (app->phase) {
-    case PHASE_WARMUP:
-        deadline = deadline_after(app->phase_start_ns, app->config.warmup_s);
-        break;
-    case PHASE_MEASURE:
-        deadline = app->next_interval_ns < app->measurement_end_ns ?
-            app->next_interval_ns : app->measurement_end_ns;
-        break;
-    case PHASE_DRAIN:
-        deadline = app->drain_deadline_ns;
-        break;
-    case PHASE_CONNECT:
-    case PHASE_PREFLIGHT:
-        /* No phase deadline; only the progress timeout below applies. */
-        deadline = UINT64_MAX;
-        break;
-    case PHASE_DONE:
-        return -1;
-    default:
-        return -1;
-    }
-    if (deadline <= now_ns) {
+    run->workers = calloc(run->thread_count, sizeof(*run->workers));
+    if (run->workers == NULL) {
+        run_fail(run, ERROR_IO, "allocating worker list: %s", strerror(errno));
         return 0;
     }
-    delta = deadline - now_ns;
-    if (app->phase != PHASE_DRAIN) {
-        uint64_t stall = deadline_after(app->last_progress_ns,
-                                        app->config.timeout_s);
+    for (i = 0; i < run->thread_count && !run_failed(run); i++) {
+        worker_t *worker = calloc(1, sizeof(*worker));
+        int error;
 
-        if (stall <= now_ns) {
-            return 0;
-        }
-        if (stall - now_ns < delta) {
-            delta = stall - now_ns;
-        }
-    }
-    milliseconds = delta / 1000000;
-    if (delta % 1000000 != 0) {
-        milliseconds++;
-    }
-    return milliseconds > INT_MAX ? INT_MAX : (int)milliseconds;
-}
-
-static int
-run(app_t *app)
-{
-    int event_capacity = (int)(app->config.connections * 2U);
-
-    app->phase = PHASE_CONNECT;
-    app->message_size = NBP_HDR_LEN + app->config.payload_size;
-    app->ev = ev_new((int)app->config.connections);
-    if (app->ev == NULL) {
-        app_fail(app, ERROR_IO, "creating event loop: %s", strerror(errno));
-        return -1;
-    }
-    app->events = calloc((size_t)event_capacity, sizeof(*app->events));
-    if (app->events == NULL) {
-        app_fail(app, ERROR_IO, "allocating event buffer: %s",
-                 strerror(errno));
-        return -1;
-    }
-    if (app->config.mode == MODE_RR) {
-        int error = hdr_init(1, NBGEN_HISTOGRAM_MAX_NS, 3, &app->latency);
-
-        if (error == 0) {
-            error = hdr_init(1, NBGEN_HISTOGRAM_MAX_NS, 3,
-                             &app->interval_latency);
-        }
-        if (error != 0) {
-            app_fail(app, ERROR_IO, "initializing latency histogram: %s",
-                     strerror(error));
-            return -1;
-        }
-    }
-    app->last_progress_ns = monotonic_ns();
-    if (connections_open(app) != 0) {
-        return -1;
-    }
-
-    while (!app->fatal && app->phase != PHASE_DONE) {
-        uint64_t now_ns = monotonic_ns();
-        int ready;
-        int i;
-
-        advance_phase(app, now_ns);
-        if (app->fatal || app->phase == PHASE_DONE) {
-            break;
-        }
-        /* The drain phase has its own deadline. */
-        if (app->phase != PHASE_DRAIN &&
-            now_ns >= deadline_after(app->last_progress_ns,
-                                     app->config.timeout_s)) {
-            app_fail(app, ERROR_IO, "no progress for %.9g s in phase %s",
-                     app->config.timeout_s, phase_name(app->phase));
-            break;
-        }
-        ready = ev_wait(app->ev, app->events, event_capacity,
-                        wait_timeout_ms(app, now_ns));
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            app_fail(app, ERROR_IO, "waiting for events: %s",
+        if (worker == NULL) {
+            run_fail(run, ERROR_IO, "allocating worker %u: %s", i,
                      strerror(errno));
             break;
         }
-
-        /* Apply phase deadlines before dispatching readiness from this batch. */
-        advance_phase(app, monotonic_ns());
-        for (i = 0; i < ready && !app->fatal &&
-                    app->phase != PHASE_DONE; i++) {
-            connection_t *connection = app->events[i].udata;
-
-            connection_handle_event(connection, app->events[i].events);
+        worker->run = run;
+        worker->index = i;
+        worker->connection_count = run->config.connections / run->thread_count +
+            (i < run->config.connections % run->thread_count);
+        error = pthread_create(&worker->thread, NULL, worker_run, worker);
+        if (error != 0) {
+            run_fail(run, ERROR_IO, "starting worker %u: %s", i, strerror(error));
+            free(worker);
+            break;
         }
-        advance_phase(app, monotonic_ns());
+        run->workers[i] = worker;
     }
-    return app->fatal ? -1 : 0;
+    return i;
 }
 
 static void
-cleanup(app_t *app)
+execute(run_t *run)
 {
-    connections_close(app);
-    free(app->events);
-    app->events = NULL;
-    if (app->ev != NULL) {
-        ev_free(app->ev);
-        app->ev = NULL;
+    uint32_t started = 0;
+    uint32_t i;
+
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        run_fail(run, ERROR_IO, "ignoring SIGPIPE: %s", strerror(errno));
+    } else if (pipe(run->abort_pipe) != 0) {
+        run_fail(run, ERROR_IO, "creating wakeup pipe: %s", strerror(errno));
+    } else if (affinity_setup(run) == 0 && connection_setup(run) == 0) {
+        started = start_workers(run);
+        if (started == run->thread_count) {
+            coordinate_run(run);
+        }
     }
-    hdr_close(app->latency);
-    app->latency = NULL;
-    hdr_close(app->interval_latency);
-    app->interval_latency = NULL;
-    if (app->close_out && app->out != NULL) {
-        (void)fclose(app->out);
-        app->out = NULL;
+
+    for (i = 0; i < started; i++) {
+        (void)pthread_join(run->workers[i]->thread, NULL);
+    }
+    if (!run_failed(run)) {
+        run->phase = PHASE_DONE;
+        report_results(run);
+        (void)flush_output(run);
+    }
+    if (run_failed(run)) {
+        report_error(run, phase_name(run->fatal_phase), run->fatal_message);
+        (void)fflush(run->out);
+    }
+    for (i = 0; i < started; i++) {
+        worker_cleanup(run->workers[i]);
+    }
+    free(run->workers);
+    free(run->affinity_cpus);
+    connection_cleanup(run);
+    if (run->abort_pipe[0] >= 0) {
+        (void)close(run->abort_pipe[0]);
+        (void)close(run->abort_pipe[1]);
     }
 }
 
 int
 main(int argc, char **argv)
 {
-    app_t app;
-    config_t config;
-    int result;
+    run_t run = {.mutex = PTHREAD_MUTEX_INITIALIZER, .abort_pipe = {-1, -1}};
+    int error;
 
-    if (parse_arguments(argc, argv, &config) != 0) {
+    if (parse_arguments(argc, argv, &run.config) != 0) {
         usage(stderr);
         return 2;
     }
-    memset(&app, 0, sizeof(app));
-    app.config = config;
-    app.out = stdout;
-    if (config.out_path != NULL) {
-        app.out = fopen(config.out_path, "w");
-        if (app.out == NULL) {
-            app.out = stderr;
-            report_error(&app, "connect", strerror(errno));
-            (void)fflush(app.out);
+    atomic_init(&run.fatal, false);
+    run.thread_count = run.config.threads < run.config.connections ?
+        run.config.threads : run.config.connections;
+    run.message_size = NBP_HDR_LEN + run.config.payload_size;
+    run.duration_ns = seconds_to_ns(run.config.duration_s);
+    run.interval_ns = seconds_to_ns(run.config.interval_s);
+    run.interval_count = run.duration_ns / run.interval_ns +
+        (run.duration_ns % run.interval_ns != 0);
+    /* Bound the total across workers, including in stream mode. */
+    if (run.interval_count > NBGEN_MAX_HISTOGRAMS / run.thread_count) {
+        (void)fprintf(stderr, "nbgen: --threads, --duration and --interval "
+                      "give more than %d interval histograms\n",
+                      NBGEN_MAX_HISTOGRAMS);
+        return 2;
+    }
+    run.timeout_ns = seconds_to_ns(run.config.timeout_s);
+    run.out = stdout;
+    if (run.config.out_path != NULL) {
+        run.out = fopen(run.config.out_path, "w");
+        if (run.out == NULL) {
+            run.out = stderr;
+            report_error(&run, "connect", strerror(errno));
+            (void)fflush(run.out);
             return 1;
         }
-        app.close_out = true;
-    }
-    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
-        app_fail(&app, ERROR_IO, "ignoring SIGPIPE: %s", strerror(errno));
-        cleanup(&app);
-        return 1;
     }
 
-    result = run(&app);
-    cleanup(&app);
-    return result == 0 ? 0 : 1;
+    error = pthread_cond_init(&run.phase_changed, NULL);
+    if (error == 0) {
+        execute(&run);
+        (void)pthread_cond_destroy(&run.phase_changed);
+    } else {
+        report_error(&run, "connect", strerror(error));
+        (void)fflush(run.out);
+    }
+    (void)pthread_mutex_destroy(&run.mutex);
+    if (run.out != stdout) {
+        (void)fclose(run.out);
+    }
+    return error != 0 || run_failed(&run) ? 1 : 0;
 }

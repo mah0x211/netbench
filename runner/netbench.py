@@ -33,6 +33,11 @@ SCHEMA = 1
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
+# A generator thread may wait for a CPU at most this share of the window.
+GEN_WAIT_LIMIT = 0.02
+# Counter reads and worker crossings may finish at most this share
+# of the window after each edge.
+BOUNDARY_LAG_LIMIT = 0.001
 CGROUP_ROOT = '/sys/fs/cgroup'
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
 READY_MESSAGES = 2
@@ -129,41 +134,42 @@ def pinning_available():
         is not None
 
 
-def pinned(cmd, cpu):
-    if cpu is None or not pinning_available():
+def pinned(cmd, cpus):
+    """Run cmd on the given CPU list (a comma-separated string) on Linux."""
+    if cpus is None or not pinning_available():
         return cmd
-    return ['taskset', '-c', str(cpu)] + cmd
+    return ['taskset', '-c', cpus] + cmd
 
 
-def proc_cpu_seconds(pid):
-    """User and system CPU seconds of pid from /proc, or None.
+def parse_proc_stat(text):
+    """User and system CPU seconds from the text of /proc/<pid>/stat.
 
     These are counted in clock ticks (usually 10 ms), so over a window of a
     few seconds they are coarse."""
-    stat = read_first('/proc/%d/stat' % pid)
-    if stat is None:
+    try:
+        fields = text.rsplit(')', 1)[1].split()
+        tick = os.sysconf('SC_CLK_TCK')
+        user = int(fields[11]) / tick
+        system = int(fields[12]) / tick
+    except (IndexError, ValueError):
         return None
-    fields = stat.rsplit(')', 1)[1].split()
-    tick = os.sysconf('SC_CLK_TCK')
-    user = int(fields[11]) / tick
-    system = int(fields[12]) / tick
     return {'user_s': user, 'sys_s': system, 'total_s': user + system}
 
 
-def cgroup_cpu_seconds(path):
-    """CPU seconds of every task in the cgroup v2 at path, or None.
+def parse_cgroup_stat(text):
+    """User, system and total CPU seconds from a cgroup v2 cpu.stat.
 
     usage_usec is the scheduler's runtime, kept in nanoseconds and exported in
     microseconds. The kernel splits it into user and system time in the
     proportion of its tick samples, so the split is approximate while the
     total is exact."""
     try:
-        with open(os.path.join(path, 'cpu.stat')) as f:
-            values = dict(line.split() for line in f if line.strip())
+        values = dict(line.split() for line in text.splitlines()
+                      if line.strip())
         return {'user_s': int(values['user_usec']) / 1e6,
                 'sys_s': int(values['system_usec']) / 1e6,
                 'total_s': int(values['usage_usec']) / 1e6}
-    except (OSError, KeyError, ValueError):
+    except (KeyError, ValueError):
         return None
 
 
@@ -262,6 +268,25 @@ def parse_stats(stderr):
 
 # ------------------------------------------------------------------- cell
 
+def generator_utilization(summary, busy_poll=False):
+    """Share of the window used by the busiest generator thread.
+
+    A busy-polling thread uses all of its CPU, so work time shows how close
+    it is to its limit. For a blocking thread, CPU time includes work done
+    inside the event wait."""
+    duration = summary.get('duration_s')
+    if not duration:
+        return None
+    per_thread = summary.get('thread_busy_s') if busy_poll else None
+    per_thread = per_thread or summary.get('thread_cpu_s')
+    if per_thread:
+        busy = max(per_thread)
+    else:
+        cpu = summary.get('cpu') or {}
+        busy = cpu.get('user_s', 0) + cpu.get('sys_s', 0)
+    return busy / duration
+
+
 def cpu_delta(before, after):
     if before is None or after is None:
         return None
@@ -280,6 +305,8 @@ def run_cell(cell, args, outdir, index):
         'target': target, 'variant': variant, 'role': role, 'mode': mode,
         'size': size, 'conns': conns, 'recv_size': args.recv_size,
         'server_cpu': args.server_cpu, 'gen_cpu': args.gen_cpu,
+        'gen_threads': args.gen_threads, 'gen_threads_effective': None,
+        'gen_busy_poll': not args.no_busy_poll,
         'valid': False, 'invalid_reasons': [],
     }
     server = subprocess.Popen(pinned([run_sh, variant], args.server_cpu),
@@ -288,15 +315,20 @@ def run_cell(cell, args, outdir, index):
     # The server is moved into its own cgroup before it is ready, long before
     # the measurement window opens; threads it creates later stay inside.
     cgroup = enter_cgroup(args.cgroup_parent, index, server.pid)
+    # nbgen reads the server's CPU counters itself at the window's edges, so
+    # that the CPU time and the messages cover the same interval.
     if cgroup is not None:
         record['cpu_source'] = 'cgroup'
-        sample_cpu = lambda: cgroup_cpu_seconds(cgroup)  # noqa: E731
+        cpu_file = os.path.join(cgroup, 'cpu.stat')
+        parse_cpu = parse_cgroup_stat
     elif sys.platform.startswith('linux'):
         record['cpu_source'] = 'proc'
-        sample_cpu = lambda: proc_cpu_seconds(server.pid)  # noqa: E731
+        cpu_file = '/proc/%d/stat' % server.pid
+        parse_cpu = parse_proc_stat
     else:
         record['cpu_source'] = None
-        sample_cpu = lambda: None  # noqa: E731
+        cpu_file = None
+        parse_cpu = None
     gen_path = os.path.join(outdir, 'cell-%04d.ndjson' % index)
     try:
         if not conformance.wait_ready(host, port, READY_TIMEOUT):
@@ -306,9 +338,15 @@ def run_cell(cell, args, outdir, index):
         cmd = [NBGEN, '--host', host, '--port', str(port), '--mode', mode,
                '--size', str(size), '--conns', str(conns),
                '--warmup', str(args.warmup), '--duration', str(args.duration),
-               '--validate', args.validate,
+               '--validate', args.validate, '--threads', str(args.gen_threads),
                '--label', '%s:%s' % (target, variant)]
+        if args.no_busy_poll:
+            cmd.append('--no-busy-poll')
+        if cpu_file is not None:
+            cmd += ['--cpu-file', cpu_file]
         samples = {}
+        phase_timings = []
+        metadata = None
         summary = None
         error = None
         with open(gen_path, 'w') as out:
@@ -319,7 +357,12 @@ def run_cell(cell, args, outdir, index):
                 obj = json.loads(line)
                 kind = obj.get('type')
                 if kind == 'phase':
-                    samples[obj['phase']] = sample_cpu()
+                    phase_timings.append((obj.get('lag_s'),
+                                          obj.get('read_s')))
+                    if 'cpu_file' in obj:
+                        samples[obj['phase']] = parse_cpu(obj['cpu_file'])
+                elif kind == 'metadata':
+                    metadata = obj
                 elif kind == 'summary':
                     summary = obj
                 elif kind == 'error':
@@ -327,6 +370,7 @@ def run_cell(cell, args, outdir, index):
             gen.wait()
 
         record['generator_exit'] = gen.returncode
+        record['gen_threads_effective'] = (metadata or {}).get('threads')
         if gen.returncode != 0 or summary is None:
             record['invalid_reasons'].append('generator_failed')
             record['generator_error'] = error
@@ -336,18 +380,38 @@ def run_cell(cell, args, outdir, index):
         record['server_cpu_measure'] = cpu_delta(
             samples.get('measure_start'), samples.get('measure_end'))
         record['server_peak_rss_kib'] = proc_peak_rss_kib(server.pid)
+        record['worker_cpus'] = (metadata or {}).get('worker_cpus')
+        record['connection_messages'] = summary.get('connection_messages')
 
-        gen_cpu = summary.get('cpu') or {}
-        busy = (gen_cpu.get('user_s', 0) + gen_cpu.get('sys_s', 0))
-        record['generator_utilization'] = round(
-            busy / summary['duration_s'], 3) if summary['duration_s'] else None
+        # Keep each edge's lag and read time together when checking its deadline.
+        record['boundary_lag_s'] = max(
+            (lag for lag, _ in phase_timings if lag is not None), default=None)
+        record['boundary_read_s'] = max(
+            (read for _, read in phase_timings if read is not None), default=None)
+        generator_lag = max(summary.get('thread_lag_s') or [], default=None)
+        record['generator_lag_s'] = generator_lag
+        lag_limit = BOUNDARY_LAG_LIMIT * summary['duration_s']
+        if any((lag or 0) + (read or 0) > lag_limit
+               for lag, read in phase_timings) or (
+                generator_lag is not None and generator_lag > lag_limit):
+            record['invalid_reasons'].append('boundary_late')
+
+        utilization = generator_utilization(
+            summary, (metadata or {}).get('busy_poll') is True)
+        record['generator_utilization'] = \
+            None if utilization is None else round(utilization, 3)
         # A saturated generator measures itself, not the server. For a
         # subject that invalidates the run; for a control target the values
         # are kept and marked, because they show the generator's ceiling.
-        record['generator_bound'] = \
-            (record['generator_utilization'] or 0) >= GEN_SATURATION
+        record['generator_bound'] = (utilization or 0) >= GEN_SATURATION
         if record['generator_bound'] and role != 'control':
             record['invalid_reasons'].append('generator_saturated')
+        # A generator thread that waits for a CPU falls behind without
+        # looking busy, whatever the target.
+        waits = summary.get('thread_wait_s')
+        record['generator_wait_s'] = max(waits) if waits else None
+        if waits and max(waits) > GEN_WAIT_LIMIT * summary['duration_s']:
+            record['invalid_reasons'].append('generator_contended')
 
         if server.poll() is not None:
             record['invalid_reasons'].append('server_exited')
@@ -408,6 +472,8 @@ def cmd_run(args):
         print('nbgen is not built; run make build', file=sys.stderr)
         return 2
 
+    if args.gen_threads is None:
+        args.gen_threads = len(args.gen_cpu.split(',')) if args.gen_cpu else 1
     args.cgroup_parent = cgroup_parent(args.cgroup)
     if sys.platform.startswith('linux') and args.cgroup_parent is None:
         print('server CPU time comes from /proc in clock ticks; '
@@ -528,9 +594,12 @@ def cmd_report(args):
         'mixed sources: %s' % ', '.join(sorted(str(x) for x in sources))))
     run_args = env.get('args', {})
     print('- repetitions: %s, warmup %ss, duration %ss, read size %s, '
-          'seed %s\n'
+          'up to %s generator threads, one per connection at most, '
+          '%s, seed %s\n'
           % (run_args.get('repeat'), run_args.get('warmup'),
              run_args.get('duration'), run_args.get('recv_size'),
+             run_args.get('gen_threads') or 1,
+             'blocking' if run_args.get('no_busy_poll', True) else 'busy polling',
              env.get('seed')))
     print('Each value is the mean over valid runs, each run on a fresh '
           'server, with the half-width of its 95 %% confidence interval as a '
@@ -538,9 +607,11 @@ def cmd_report(args):
           'interval wider than \u00b1%g %%: more runs are needed for that '
           'row. server us/msg is the server\'s CPU time per message in the '
           'measurement window, and user %% its share of user time. rr '
-          'latencies are closed-loop. gen %% is the generator\'s CPU '
-          'utilisation; "gen-bound" marks control rows where the generator '
-          'saturated, so they show its ceiling rather than the server\'s.\n'
+          'latencies are closed-loop. gen %% uses work time when busy '
+          'polling and CPU time when blocking, as a share of the window '
+          'for the busiest generator thread. "gen-bound" marks '
+          'control rows where the generator saturated, so they show its '
+          'ceiling rather than the server\'s.\n'
           % args.ci_target)
     print('| target | mode | size | conns | valid | msgs/s | server us/msg '
           '| user % | p50 us | p99 us | gen % |')
@@ -590,6 +661,17 @@ def int_list(text):
     return [int(x) for x in text.split(',') if x]
 
 
+def cpu_list(text):
+    """Validate a comma-separated list of CPU numbers and keep it as text."""
+    cpus = [x for x in text.split(',') if x]
+    if not cpus or not all(x.isascii() and x.isdigit() for x in cpus):
+        raise argparse.ArgumentTypeError('not a CPU list: %r' % text)
+    cpus = [str(int(cpu)) for cpu in cpus]
+    if len(set(cpus)) != len(cpus):
+        raise argparse.ArgumentTypeError('duplicate CPUs in %r' % text)
+    return ','.join(cpus)
+
+
 def positive_int(text):
     value = int(text)
     if value < 1:
@@ -618,8 +700,17 @@ def main(argv=None):
                      help='largest read a target may request at once '
                           '(NETBENCH_RECV_SIZE)')
     run.add_argument('--validate', choices=['full', 'header'], default='header')
-    run.add_argument('--server-cpu', type=int, default=None)
-    run.add_argument('--gen-cpu', type=int, default=None)
+    run.add_argument('--server-cpu', type=cpu_list, default=None,
+                     help='comma-separated CPUs for the server (Linux)')
+    run.add_argument('--gen-cpu', type=cpu_list, default=None,
+                     help='comma-separated CPUs for the generator (Linux)')
+    run.add_argument('--no-busy-poll', action='store_true',
+                     help='let generator threads block while waiting '
+                          '(over loopback the server then pays for waking '
+                          'them)')
+    run.add_argument('--gen-threads', type=positive_int, default=None,
+                     help='maximum generator threads (default: one per '
+                          '--gen-cpu CPU, otherwise 1)')
     run.add_argument('--cgroup', default='auto',
                      help='cgroup v2 directory to create server cgroups in '
                           '(Linux): "auto" tries this process\'s own cgroup, '
@@ -640,6 +731,17 @@ def main(argv=None):
             print('%s:%s (%s)' % (target, variant, role))
         return 0
     if args.command == 'run':
+        if pinning_available():
+            if (args.server_cpu is None) != (args.gen_cpu is None):
+                run.error('--server-cpu and --gen-cpu must be given together')
+            if args.gen_cpu is not None:
+                gen_cpus = set(args.gen_cpu.split(','))
+                if gen_cpus.intersection(args.server_cpu.split(',')):
+                    run.error('--server-cpu and --gen-cpu must not share CPUs')
+                if (args.gen_threads is not None and
+                        args.gen_threads > len(gen_cpus)):
+                    run.error('--gen-threads exceeds the number of '
+                              '--gen-cpu CPUs')
         if args.seed is None:
             args.seed = random.randrange(1 << 31)
         return cmd_run(args)
