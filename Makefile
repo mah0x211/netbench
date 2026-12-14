@@ -4,34 +4,60 @@ CFLAGS ?= -O2
 # and the warnings.
 NB_CFLAGS := -std=c11 -Wall -Wextra -Werror -pedantic
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Ilib
+PYTHON ?= python3
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
+NB_PLATFORM := darwin
+NB_EV_BACKENDS := kqueue poll
 CPPFLAGS += -D_DARWIN_C_SOURCE
+else ifeq ($(UNAME_S),Linux)
+NB_PLATFORM := linux
+NB_EV_BACKENDS := epoll poll
+else
+$(error unsupported platform: $(UNAME_S))
 endif
 
 BUILD_DIR := build
-LIB_OBJECTS := $(BUILD_DIR)/nbp.o
-TEST_OBJECTS := $(BUILD_DIR)/test_nbp.o
-TEST_BINARY := $(BUILD_DIR)/test_nbp
+NB_COMPILE = $(CC) $(CPPFLAGS) $(NB_CFLAGS) $(CFLAGS)
+LIB_HEADERS := $(wildcard lib/*.h)
 
-.PHONY: build check clean
+# Targets: every targets/<name>/config.mk declares a benchmark target (see
+# doc/targets.md). Only targets that support this platform are built.
+TARGETS := $(sort $(patsubst targets/%/config.mk,%,$(wildcard targets/*/config.mk)))
+include $(wildcard targets/*/config.mk)
+NB_ACTIVE := $(foreach t,$(TARGETS),$(if $(filter $(NB_PLATFORM),$($(t)_PLATFORMS)),$(t)))
+TARGET_BUILDS := $(foreach t,$(NB_ACTIVE),$($(t)_BUILD))
+TARGET_VARIANTS := $(foreach t,$(NB_ACTIVE),$(foreach v,$($(t)_VARIANTS),$(t):$(v):$($(t)_ROLE)))
 
-build: $(LIB_OBJECTS) $(TEST_BINARY)
+TEST_BINARIES := $(BUILD_DIR)/test_nbp $(foreach b,$(NB_EV_BACKENDS),$(BUILD_DIR)/test_ev_$(b))
+
+.PHONY: build check list clean
+# Keep objects built through pattern rules instead of deleting them as
+# intermediates.
+.SECONDARY:
+
+build: $(TEST_BINARIES) $(TARGET_BUILDS)
 
 check: build
-	$(TEST_BINARY)
+	@for t in $(TEST_BINARIES); do $$t || exit 1; done
+	$(PYTHON) tests/selftest_conformance.py
+	$(PYTHON) tests/check_targets.py $(TARGET_VARIANTS)
 
-$(BUILD_DIR)/nbp.o: lib/nbp.c lib/nbp.h
-	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(NB_CFLAGS) $(CFLAGS) -c lib/nbp.c -o $@
+list:
+	@for tv in $(TARGET_VARIANTS); do printf '%s\n' "$$tv"; done
 
-$(BUILD_DIR)/test_nbp.o: tests/test_nbp.c lib/nbp.h
-	mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(NB_CFLAGS) $(CFLAGS) -c tests/test_nbp.c -o $@
+$(BUILD_DIR)/lib/%.o: lib/%.c $(LIB_HEADERS)
+	@mkdir -p $(@D)
+	$(NB_COMPILE) -c $< -o $@
 
-$(TEST_BINARY): $(TEST_OBJECTS) $(LIB_OBJECTS)
-	$(CC) $(NB_CFLAGS) $(CFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+$(BUILD_DIR)/test_nbp: tests/test_nbp.c $(BUILD_DIR)/lib/nbp.o
+	@mkdir -p $(@D)
+	$(NB_COMPILE) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+$(BUILD_DIR)/test_ev_%: tests/test_ev.c $(BUILD_DIR)/lib/ev_%.o
+	@mkdir -p $(@D)
+	$(NB_COMPILE) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 clean:
 	$(RM) -r $(BUILD_DIR)

@@ -14,9 +14,21 @@ target name:
 - `<name>_ROLE`: `control` or `subject`.
 - `<name>_NOTES`: free text describing deviations from the fairness rules. The
   runner includes this text in results.
+- `<name>_BUILD`: build products that `make build` must create (may be
+  empty).
 
-Build rules may be defined directly in `config.mk` or delegated to a
-`build.sh` script.
+The top-level Makefile includes every `config.mk`, so build rules for the
+products in `<name>_BUILD` are written there as ordinary make rules; they may
+delegate to a `build.sh` script. These variables are available to them:
+
+- `NB_PLATFORM`: the current platform, `linux` or `darwin`. Variants that
+  exist only on some platforms are selected with it.
+- `BUILD_DIR`: the build output directory; put products under
+  `$(BUILD_DIR)/targets/<name>/`.
+- `NB_COMPILE`: the C compiler command with the project's flags.
+
+Targets whose `<name>_PLATFORMS` does not include the current platform are
+neither built nor run.
 
 ## Optional dependency scripts
 
@@ -54,6 +66,14 @@ Unless declared in `<name>_NOTES`, every target must:
   equivalent zero-copy echo shortcuts.
 
 Every deviation from these rules must be stated in `<name>_NOTES`.
+
+## Checking a target
+
+`make check` starts every variant of every target through `run.sh`, waits for
+readiness, runs the protocol conformance cases in `tests/conformance.py`,
+confirms that the server process replaced `run.sh`, stops it with `SIGTERM`
+and checks that it exits with status 0 in time. For `control` targets it also
+requires the statistics line described below.
 
 ## Optional statistics
 
