@@ -86,11 +86,12 @@ stays where the kernel puts it: the server pays for receiving its responses and
 the generator for receiving its requests, which is the same kernel work for
 every target at a given message size and connection count. The cost per message
 is thus the server's cost over loopback, not the cost it would have with
-clients on other machines. On Linux the runner moves each server into its own
-cgroup v2 and reads `cpu.stat`, which counts every thread of the server with
-microsecond resolution; when no cgroup can be created (see `--cgroup`), it
-falls back to `/proc`, which counts in clock ticks. macOS reports no server CPU
-time.
+clients on other machines. On Linux the runner starts each server inside its
+own cgroup v2 and reads `cpu.stat`, which counts every thread and process of
+the server with microsecond resolution. When no cgroup can be created or its
+`cpu.stat` lacks the cgroup v2 counters (see `--cgroup`), it falls back to
+`/proc`, which counts in clock ticks and only the server's main process. macOS
+reports no server CPU time.
 
 Each measurement starts a fresh server, and the order of measurements is
 shuffled in every repetition so that drift over time does not favour one
@@ -102,18 +103,22 @@ rows whose throughput or cost interval is wider than ±2.5 %
 repetitions.
 
 A measurement is invalid when the generator fails, the server exits or does not
-stop on `SIGTERM`, or a server that reports statistics disagrees with the
-generator's totals. The generator reads the server's CPU counters itself at
-the window's edges, so that the CPU time and the messages cover the same
-interval. A measurement is invalid if a counter read finishes more than
-0.1 % of the window after its scheduled edge, or if any generator thread
-crosses either edge that late. So is one in which a generator thread waited
-for a CPU for more than 2 % of the window, since it fell behind without
-looking busy. When a generator thread works for 90 % of the window or more
-(with `--no-busy-poll`: uses 90 % of its CPU), the generator measures itself
-rather than the server: such runs are
-invalid for subject targets, and are kept but marked "gen-bound" for control
-targets, where they show the generator's ceiling.
+stop on `SIGTERM`, a process the server started outlives it, or a server that
+reports statistics disagrees with the generator's totals. After each
+measurement the runner kills whatever is left of the server, so that nothing
+uses CPU during the next one, and stops if it cannot. Without a cgroup it can
+find only the processes that stay in the server's process group. The generator
+reads the server's CPU counters itself at the window's edges, so that the CPU
+time and the messages cover the same interval. A measurement is invalid if a
+counter read finishes more than 0.1 % of the window after its scheduled edge,
+if any generator thread crosses either edge that late, or, on Linux, if either
+CPU sample is missing or cannot be parsed. So is one in which a generator
+thread waited for a CPU for more than 2 % of the window, since it fell behind
+without looking busy. When a generator thread works for 90 % of the window or
+more (with `--no-busy-poll`: uses 90 % of its CPU), the generator measures
+itself rather than the server: such runs are invalid for subject targets, and
+are kept but marked "gen-bound" for control targets, where they show the
+generator's ceiling.
 
 ## Measurement conditions
 

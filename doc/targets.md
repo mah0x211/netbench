@@ -48,7 +48,14 @@ matches the requested revisions. The `deps/` directory is not tracked by Git.
 - listen on the host and port from `NETBENCH_HOST` and `NETBENCH_PORT`;
 - use `exec` to run the server in the foreground, so the script PID becomes the
   server PID used for CPU pinning and `/proc` statistics; and
-- exit within five seconds after receiving `SIGTERM`.
+- exit within five seconds after receiving `SIGTERM`, together with every
+  process it started.
+
+The runner starts the server in a session of its own and, on Linux, inside a
+cgroup of its own, so the processes it starts are counted with it and are
+killed when the measurement ends. Without a cgroup (macOS, or `--cgroup none`)
+only the processes that stay in the server's process group are found, and only
+the main process's CPU time is counted.
 
 The runner also sets `NETBENCH_RECV_SIZE`, described under request handling.
 A target uses 16384 when it is unset.
@@ -68,10 +75,16 @@ must:
 - handle one message at a time: when the bytes already read hold another
   complete message, handle it without reading again, and read only when no
   complete message is left; and
-- write each response with one write call, header and payload together from
-  one buffer or with `writev`, and write the rest after a partial write. Never
-  combine responses to several messages in one write, and do not handle the
-  next message until the current response has been written.
+- start each response with one write call that passes the header and the
+  payload together, from one buffer or with `writev`. Call again only for what
+  that call did not write: the rest after a partial write, or the whole
+  response after a call that wrote nothing (`EAGAIN`, `EINTR`). Never combine
+  responses to several messages in one write, and do not handle the next
+  message until the current response has been written.
+
+A call here is a call to the socket API the target uses, such as `write` in C
+or `Conn.Write` in Go. A runtime may retry inside such a call; that is still
+one call.
 
 When to stop reading and wait for the next readiness event, for example after
 a short read or only after `EAGAIN`, is up to the target: that is part of what

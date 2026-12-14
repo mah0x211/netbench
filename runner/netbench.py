@@ -22,6 +22,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import conformance  # noqa: E402
 
 NBGEN = os.path.join(ROOT, 'build', 'generator', 'nbgen')
-SCHEMA = 1
+SCHEMA = 2
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
@@ -173,6 +174,11 @@ def parse_cgroup_stat(text):
         return None
 
 
+def cgroup_cpu_ok(path):
+    stat = read_first(os.path.join(path, 'cpu.stat'))
+    return parse_cgroup_stat(stat or '') is not None
+
+
 def own_cgroup():
     """The cgroup v2 directory of this process, or None."""
     try:
@@ -210,8 +216,8 @@ def cgroup_parent(choice):
     return path
 
 
-def enter_cgroup(parent, index, pid):
-    """Create a cgroup for one server and move pid into it, or return None."""
+def make_cgroup(parent, index):
+    """Create an empty cgroup for one server, or return None."""
     if parent is None:
         return None
     path = os.path.join(parent, 'netbench-%d-%d' % (os.getpid(), index))
@@ -219,25 +225,201 @@ def enter_cgroup(parent, index, pid):
         os.mkdir(path)
     except OSError:
         return None
-    try:
-        with open(os.path.join(path, 'cgroup.procs'), 'w') as f:
-            f.write(str(pid))
-    except OSError:
-        leave_cgroup(path)
-        return None
     return path
 
 
-def leave_cgroup(path):
-    if path is None:
-        return
-    for _ in range(50):
+def start_server(cmd, env, cgroup):
+    """Start the server in a session of its own.
+
+    With a cgroup, the child joins it before it executes the server, so that
+    every process the server starts, even before it is ready, is counted and
+    can be stopped with it. Returns the process and the cgroup it joined,
+    which is None when joining failed."""
+    def join():
+        fd = os.open(os.path.join(cgroup, 'cgroup.procs'), os.O_WRONLY)
+        try:
+            os.write(fd, b'0')
+        finally:
+            os.close(fd)
+
+    def spawn(preexec):
+        return subprocess.Popen(cmd, env=env, cwd=ROOT,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True,
+                                start_new_session=True, preexec_fn=preexec)
+
+    if cgroup is not None:
+        try:
+            return spawn(join), cgroup
+        except subprocess.SubprocessError:
+            remove_cgroup(cgroup)
+        except OSError:
+            # The server could not be executed; the child that joined has
+            # already exited, so the cgroup is empty.
+            remove_cgroup(cgroup)
+            raise
+    return spawn(None), None
+
+
+class StderrReader(threading.Thread):
+    """Collect the server's stderr while it runs, so that the server never
+    blocks on a full pipe and its last lines can be read even when a process
+    it started keeps the pipe open."""
+
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.lines = []
+
+    def run(self):
+        try:
+            for line in self.stream:
+                self.lines.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def text(self):
+        return ''.join(self.lines)
+
+
+def exit_status(server):
+    """The exit status of the server's main process, or None while it runs.
+
+    The process is not reaped, so its pid, which is also the id of its
+    session and process group, cannot be reused until kill_server() has
+    signalled everything the server started."""
+    try:
+        info = os.waitid(os.P_PID, server.pid,
+                         os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return server.returncode if server.returncode is not None else -1
+    if info is None:
+        return None
+    if info.si_code == os.CLD_EXITED:
+        return info.si_status
+    return -info.si_status
+
+
+def zombie(pid):
+    """Whether pid has exited and waits to be reaped (Linux only)."""
+    stat = read_first('/proc/%d/stat' % pid)
+    if stat is None:
+        return True
+    return stat[stat.rfind(')') + 2:].startswith('Z')
+
+
+def live_members(server, cgroup):
+    """The processes of the server that are still running.
+
+    With a cgroup these are its members; without one, the members of the
+    server's process group, which a process can leave. Exited processes that
+    wait to be reaped, the server's own main process among them, do not
+    count."""
+    if cgroup is not None:
+        return [pid for pid in cgroup_pids(cgroup) if not zombie(pid)]
+    try:
+        out = subprocess.run(['ps', '-A', '-o', 'pid=,pgid=,stat='],
+                             capture_output=True, text=True,
+                             check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    pids = []
+    for line in out.splitlines():
+        fields = line.split()
+        if (len(fields) >= 3 and fields[1] == str(server.pid)
+                and not fields[2].startswith('Z')):
+            pids.append(int(fields[0]))
+    return pids
+
+
+def cgroup_pids(path):
+    try:
+        with open(os.path.join(path, 'cgroup.procs')) as f:
+            return [int(x) for x in f.read().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def write_control(path, value):
+    with open(path, 'w') as f:
+        f.write(value)
+
+
+def kill_cgroup(path):
+    """Kill every member of a cgroup. Returns False if the cgroup refused."""
+    try:
+        write_control(os.path.join(path, 'cgroup.kill'), '1')
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    # cgroup.kill needs Linux 5.14. Freeze the cgroup first where possible,
+    # so that no member can exit and have its pid reused between reading
+    # the members and signalling them.
+    freeze = os.path.join(path, 'cgroup.freeze')
+    try:
+        write_control(freeze, '1')
+    except OSError:
+        freeze = None
+    for pid in cgroup_pids(path):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            # The caller checks what is left running.
+            pass
+    if freeze is not None:
+        try:
+            write_control(freeze, '0')
+        except OSError:
+            pass
+    return True
+
+
+def remove_cgroup(path, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while True:
         try:
             os.rmdir(path)
-            return
+            return True
+        except FileNotFoundError:
+            return True
         except OSError:
-            # The exited server can take a moment to leave the cgroup.
+            # Killed processes take a moment to leave the cgroup.
+            if time.monotonic() >= deadline:
+                return False
             time.sleep(0.01)
+
+
+def wait_for(condition, deadline):
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def kill_server(server, cgroup):
+    """Kill every process the server started, reap the server and remove
+    its cgroup. Returns False when something may still be running."""
+    if cgroup is None:
+        # The server is not reaped yet, so its pid still names only the
+        # group it leads. Whether the signal worked is judged by what is
+        # left running: macOS refuses with EPERM to signal a group in which
+        # only exited processes remain.
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        killed = wait_for(lambda: not live_members(server, None),
+                          time.monotonic() + 1.0)
+        server.wait()
+        return killed
+    killed = kill_cgroup(cgroup)
+    killed = wait_for(lambda: not live_members(server, cgroup),
+                      time.monotonic() + 1.0) and killed
+    server.wait()
+    return remove_cgroup(cgroup) and killed
 
 
 def proc_peak_rss_kib(pid):
@@ -309,12 +491,16 @@ def run_cell(cell, args, outdir, index):
         'gen_busy_poll': not args.no_busy_poll,
         'valid': False, 'invalid_reasons': [],
     }
-    server = subprocess.Popen(pinned([run_sh, variant], args.server_cpu),
-                              env=env, cwd=ROOT, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE, text=True)
-    # The server is moved into its own cgroup before it is ready, long before
-    # the measurement window opens; threads it creates later stay inside.
-    cgroup = enter_cgroup(args.cgroup_parent, index, server.pid)
+    cgroup = make_cgroup(args.cgroup_parent, index)
+    # A cgroup v1 directory can be created and joined, but lacks the cgroup
+    # v2 counters that the CPU time is read from.
+    if cgroup is not None and not cgroup_cpu_ok(cgroup):
+        remove_cgroup(cgroup)
+        cgroup = None
+    server, cgroup = start_server(pinned([run_sh, variant], args.server_cpu),
+                                  env, cgroup)
+    stderr = StderrReader(server.stderr)
+    stderr.start()
     # nbgen reads the server's CPU counters itself at the window's edges, so
     # that the CPU time and the messages cover the same interval.
     if cgroup is not None:
@@ -379,6 +565,9 @@ def run_cell(cell, args, outdir, index):
 
         record['server_cpu_measure'] = cpu_delta(
             samples.get('measure_start'), samples.get('measure_end'))
+        if (sys.platform.startswith('linux')
+                and record['server_cpu_measure'] is None):
+            record['invalid_reasons'].append('cpu_missing')
         record['server_peak_rss_kib'] = proc_peak_rss_kib(server.pid)
         record['worker_cpus'] = (metadata or {}).get('worker_cpus')
         record['connection_messages'] = summary.get('connection_messages')
@@ -413,18 +602,22 @@ def run_cell(cell, args, outdir, index):
         if waits and max(waits) > GEN_WAIT_LIMIT * summary['duration_s']:
             record['invalid_reasons'].append('generator_contended')
 
-        if server.poll() is not None:
+        if exit_status(server) is not None:
             record['invalid_reasons'].append('server_exited')
             return record
-        server.send_signal(signal.SIGTERM)
-        try:
-            _, stderr = server.communicate(timeout=STOP_TIMEOUT)
-        except subprocess.TimeoutExpired:
+        # The server and every process it started get one deadline.
+        deadline = time.monotonic() + STOP_TIMEOUT
+        os.kill(server.pid, signal.SIGTERM)
+        if not wait_for(lambda: exit_status(server) is not None, deadline):
             record['invalid_reasons'].append('server_stop_timeout')
             return record
-        if server.returncode != 0:
+        if exit_status(server) != 0:
             record['invalid_reasons'].append('server_exit_status')
-        stats = parse_stats(stderr)
+        # A worker that outlives the server would use CPU in later runs.
+        if not wait_for(lambda: not live_members(server, cgroup), deadline):
+            record['invalid_reasons'].append('server_left_processes')
+        stderr.join(max(0.0, deadline - time.monotonic()))
+        stats = parse_stats(stderr.text())
         record['server_stats'] = stats
         if stats is not None:
             totals = summary.get('totals') or {}
@@ -443,10 +636,9 @@ def run_cell(cell, args, outdir, index):
         record['valid'] = not record['invalid_reasons']
         return record
     finally:
-        if server.poll() is None:
-            server.kill()
-            server.wait()
-        leave_cgroup(cgroup)
+        if not kill_server(server, cgroup):
+            record['invalid_reasons'].append('server_not_killed')
+            record['valid'] = False
 
 
 def build_cells(variants, args):
@@ -503,6 +695,10 @@ def cmd_run(args):
                 record = run_cell(cell + (rep,), args, outdir, index)
                 runs.write(json.dumps(record) + '\n')
                 runs.flush()
+                # Every later measurement would share the CPU with it.
+                if 'server_not_killed' in record['invalid_reasons']:
+                    raise SystemExit('netbench: could not kill every process '
+                                     'of %s:%s; stopping' % cell[:2])
                 if not record['valid']:
                     print('    invalid: %s' % ','.join(
                         record['invalid_reasons']), flush=True)
@@ -575,10 +771,30 @@ def cmd_report(args):
         key = (r['target'], r['variant'], r['mode'], r['size'], r['conns'])
         groups.setdefault(key, []).append(r)
 
+    source_labels = {
+        'cgroup': 'cgroup v2 cpu.stat',
+        'proc': '/proc in clock ticks (coarse)',
+        None: 'not available',
+    }
+    sources = set()
+    for r in cells:
+        if not r['valid']:
+            continue
+        source = r.get('cpu_source')
+        # Schema 1 results carry CPU times without recording their source.
+        if (source is None and r.get('schema', 1) == 1
+                and r.get('server_cpu_measure') is not None):
+            sources.add('unknown (schema 1 result)')
+        else:
+            sources.add(source_labels.get(source, str(source)))
+    if len(sources) > 1:
+        cpu_source = 'mixed sources: %s' % ', '.join(sorted(sources))
+    else:
+        cpu_source = next(iter(sources), 'not available')
+
     host = env.get('host', {})
     print('# netbench results\n')
     revision = env.get('netbench') or {}
-    sources = {r.get('cpu_source') for r in cells if r['valid']}
     print('- host: %s %s %s, %s (%s CPUs)'
           % (host.get('sysname'), host.get('release'), host.get('machine'),
              env.get('cpu_model') or 'unknown CPU', env.get('cpu_count')))
@@ -587,11 +803,7 @@ def cmd_report(args):
                                 if revision.get('dirty') else ''))
     print('- pinning: %s' % ('taskset' if env.get('pinning') else
                              'none (values are indicative only)'))
-    print('- server CPU time: %s' % (
-        'cgroup v2 cpu.stat' if sources == {'cgroup'} else
-        '/proc in clock ticks (coarse)' if sources == {'proc'} else
-        'not available' if sources <= {None} else
-        'mixed sources: %s' % ', '.join(sorted(str(x) for x in sources))))
+    print('- server CPU time: %s' % cpu_source)
     run_args = env.get('args', {})
     print('- repetitions: %s, warmup %ss, duration %ss, read size %s, '
           'up to %s generator threads, one per connection at most, '
