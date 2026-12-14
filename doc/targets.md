@@ -48,7 +48,14 @@ matches the requested revisions. The `deps/` directory is not tracked by Git.
 - listen on the host and port from `NETBENCH_HOST` and `NETBENCH_PORT`;
 - use `exec` to run the server in the foreground, so the script PID becomes the
   server PID used for CPU pinning and `/proc` statistics; and
-- exit within five seconds after receiving `SIGTERM`.
+- exit within five seconds after receiving `SIGTERM`, together with every
+  process it started.
+
+The runner starts the server in a session of its own and, on Linux, inside a
+cgroup of its own, so the processes it starts are counted with it and are
+killed when the measurement ends. Without a cgroup (macOS, or `--cgroup none`)
+only the processes that stay in the server's process group are found, and only
+the main process's CPU time is counted.
 
 The runner also sets `NETBENCH_RECV_SIZE`, described under request handling.
 A target uses 16384 when it is unset.
