@@ -22,12 +22,16 @@ BUILD_DIR := build
 NB_COMPILE = $(CC) $(CPPFLAGS) $(NB_CFLAGS) $(CFLAGS)
 LIB_HEADERS := $(wildcard lib/*.h)
 
+# Target config.mk files add rules, so name the default goal explicitly.
+.DEFAULT_GOAL := setup
+
 # Targets: every targets/<name>/config.mk declares a benchmark target (see
 # doc/targets.md). Only targets that support this platform are built.
 TARGETS := $(sort $(patsubst targets/%/config.mk,%,$(wildcard targets/*/config.mk)))
 include $(wildcard targets/*/config.mk)
 NB_ACTIVE := $(foreach t,$(TARGETS),$(if $(filter $(NB_PLATFORM),$($(t)_PLATFORMS)),$(t)))
 TARGET_BUILDS := $(foreach t,$(NB_ACTIVE),$($(t)_BUILD))
+TARGET_DEPS := $(foreach t,$(NB_ACTIVE),$($(t)_DEPS))
 TARGET_VARIANTS := $(foreach t,$(NB_ACTIVE),$(foreach v,$($(t)_VARIANTS),$(t):$(v):$($(t)_ROLE)))
 
 TEST_BINARIES := $(BUILD_DIR)/test_nbp $(foreach b,$(NB_EV_BACKENDS),$(BUILD_DIR)/test_ev_$(b))
@@ -45,7 +49,7 @@ NBGEN_OBJECTS := $(patsubst generator/%.c,$(BUILD_DIR)/generator/%.o,$(wildcard 
 # intermediates.
 .SECONDARY:
 
-setup: $(HDR_STAMP)
+setup: $(HDR_STAMP) $(TARGET_DEPS)
 
 build: $(TEST_BINARIES) $(TARGET_BUILDS) $(NBGEN)
 
