@@ -40,7 +40,7 @@ NB_GEN_BACKEND := $(firstword $(NB_EV_BACKENDS))
 NBGEN := $(BUILD_DIR)/generator/nbgen
 NBGEN_OBJECTS := $(patsubst generator/%.c,$(BUILD_DIR)/generator/%.o,$(wildcard generator/*.c))
 
-.PHONY: setup build check list clean
+.PHONY: setup build check list notes clean
 # Keep objects built through pattern rules instead of deleting them as
 # intermediates.
 .SECONDARY:
@@ -57,6 +57,10 @@ check: build
 
 list:
 	@for tv in $(TARGET_VARIANTS); do printf '%s\n' "$$tv"; done
+
+# One line per active target: name, a tab, then its <name>_NOTES.
+notes:
+	@$(foreach t,$(NB_ACTIVE),printf '%s\t%s\n' '$(t)' '$($(t)_NOTES)';)
 
 $(BUILD_DIR)/lib/%.o: lib/%.c $(LIB_HEADERS)
 	@mkdir -p $(@D)
