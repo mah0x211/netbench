@@ -16,6 +16,11 @@ const char *ev_backend(void)
     return "poll";
 }
 
+int ev_edge_supported(void)
+{
+    return 0;
+}
+
 static short to_poll(unsigned events)
 {
     return (short)(((events & EV_READ) ? POLLIN : 0) |
@@ -49,6 +54,10 @@ void ev_free(ev_t *ev)
 
 int ev_add(ev_t *ev, int fd, unsigned events, void *udata)
 {
+    if (events & EV_EDGE) {
+        errno = EINVAL;
+        return -1;
+    }
     if (ev_slots_reserve(&ev->slots, fd)) {
         return -1;
     }
@@ -74,8 +83,13 @@ int ev_add(ev_t *ev, int fd, unsigned events, void *udata)
 
 int ev_mod(ev_t *ev, int fd, unsigned events)
 {
-    ev_slot_t *s = ev_slots_get(&ev->slots, fd);
+    ev_slot_t *s;
 
+    if (events & EV_EDGE) {
+        errno = EINVAL;
+        return -1;
+    }
+    s = ev_slots_get(&ev->slots, fd);
     if (!s) {
         return -1;
     }
@@ -124,6 +138,9 @@ int ev_wait(ev_t *ev, ev_event_t *out, int max, int timeout_ms)
         }
         if (re & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
             events |= EV_READ;
+        }
+        if (re & (POLLERR | POLLHUP | POLLNVAL)) {
+            events |= EV_HUP;
         }
         if (re & POLLOUT) {
             events |= EV_WRITE;

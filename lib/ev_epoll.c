@@ -1,4 +1,4 @@
-/* ev backend for Linux epoll (level-triggered). */
+/* ev backend for Linux epoll. */
 #include "ev.h"
 #include "ev_slots.h"
 
@@ -17,10 +17,16 @@ const char *ev_backend(void)
     return "epoll";
 }
 
+int ev_edge_supported(void)
+{
+    return 1;
+}
+
 static uint32_t to_epoll(unsigned events)
 {
-    return ((events & EV_READ) ? EPOLLIN : 0) |
-           ((events & EV_WRITE) ? EPOLLOUT : 0);
+    return ((events & EV_READ) ? EPOLLIN | EPOLLRDHUP : 0) |
+           ((events & EV_WRITE) ? EPOLLOUT : 0) |
+           ((events & EV_EDGE) ? EPOLLET : 0);
 }
 
 ev_t *ev_new(int nfds)
@@ -127,6 +133,9 @@ int ev_wait(ev_t *ev, ev_event_t *out, int max, int timeout_ms)
 
         if (e & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
             events |= EV_READ;
+        }
+        if (e & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+            events |= EV_HUP;
         }
         if (e & EPOLLOUT) {
             events |= EV_WRITE;
