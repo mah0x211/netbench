@@ -30,20 +30,23 @@ python3 runner/netbench.py report results/<timestamp>
 ```
 
 `netbench.py run` measures every combination of target variant, mode, message
-size and connection count. Defaults: modes `stream` and `rr`, sizes 64, 1024,
-16384 and 65536 bytes, 1, 16 and 256 connections for `rr` (`stream` uses one),
-10 s warmup, 30 s measurement and 5 repetitions. See `netbench.py run --help`
-for the options. Results go to `results/<timestamp>/runs.ndjson`, with the raw
+size and connection count. Defaults: mode `rr`, sizes 64, 1024, 16384 and 65536
+bytes, 1, 16 and 256 connections, 2 s warmup, 3 s measurement and 5
+repetitions; add `--modes rr,stream` to include `stream`, which uses one
+connection. See `netbench.py run --help` for the options. Results go to `results/<timestamp>/runs.ndjson`, with the raw
 `nbgen` output of each measurement next to it.
 
 ## What is measured
 
+- **rr**: every connection keeps exactly one request outstanding, as clients
+  of most request/response protocols do, and concurrency comes from the number
+  of connections. It reports requests per second and the latency
+  distribution. This is a closed loop: a slow response delays the next
+  request, so latencies describe the server at the load it sustains, not at a
+  fixed offered rate. This is the main workload.
 - **stream**: one connection keeps a bounded window of pipelined requests in
-  flight. It reports throughput.
-- **rr**: every connection keeps exactly one request outstanding. It reports
-  requests per second and the latency distribution. This is a closed loop:
-  a slow response delays the next request, so latencies describe the server at
-  the load it sustains, not at a fixed offered rate.
+  flight. It shows what a single connection can carry and is a check on the
+  generator's headroom.
 
 Targets behave like request/response application servers: they read at most
 16 KiB at a time (`--recv-size`), handle one message at a time and write each
@@ -55,11 +58,24 @@ response header is checked against its request. Payloads are checked byte for
 byte during a short preflight on each connection, and throughout the run with
 `--validate full`.
 
+The main measure of a server is its CPU time per message: the CPU time the
+server used in the measurement window divided by the messages completed in
+it, split into user and system time. It is the cost of the server's own I/O
+handling, independent of how fast the generator is, and it stays comparable
+when an implementation changes how it waits for or submits I/O. On Linux the
+runner moves each server into its own cgroup v2 and reads `cpu.stat`, which
+counts every thread of the server with microsecond resolution; when no cgroup
+can be created (see `--cgroup`), it falls back to `/proc`, which counts in
+clock ticks. macOS reports no server CPU time.
+
 Each measurement starts a fresh server, and the order of measurements is
 shuffled in every repetition so that drift over time does not favour one
-target. The report shows the median and the interquartile range of the valid
-repetitions, the server's CPU time during the measurement window (Linux) and
-the generator's CPU utilisation.
+target. The report shows, for throughput, server CPU time per message,
+latencies and the generator's CPU utilisation, the mean of the valid
+repetitions with the half-width of its 95 % confidence interval, and marks
+rows whose throughput or cost interval is wider than ±2.5 %
+(`report --ci-target`) so that they can be measured again with more
+repetitions.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, or a server that reports statistics disagrees with the
