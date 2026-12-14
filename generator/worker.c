@@ -17,7 +17,6 @@ worker_response_completed(worker_t *worker, connection_t *connection,
 {
     const run_t *run = worker->run;
     interval_t *interval;
-    uint64_t index;
 
     worker->last_progress_ns = completed_ns;
     worker->run_totals.bytes_in += run->message_size;
@@ -26,11 +25,20 @@ worker_response_completed(worker_t *worker, connection_t *connection,
         return;
     }
 
-    /* Use the completion timestamp even if the event handler crossed a
-     * phase boundary mid-batch. */
-    index = (completed_ns - run->measurement_start_ns) /
-        run->interval_ns;
-    interval = &worker->intervals[index];
+    /*
+     * Use the completion timestamp even if the event handler crossed a
+     * phase boundary mid-batch. Calculate the slot only when a completion
+     * reaches a new interval, including when empty intervals were skipped.
+     */
+    if (completed_ns >= worker->interval_end_ns) {
+        uint64_t index = (completed_ns - run->measurement_start_ns) /
+            run->interval_ns;
+        uint64_t start_ns = run->measurement_start_ns + index * run->interval_ns;
+
+        worker->current_interval = &worker->intervals[index];
+        worker->interval_end_ns = add_ns(start_ns, run->interval_ns);
+    }
+    interval = worker->current_interval;
     connection->measured_messages++;
     interval->messages++;
 

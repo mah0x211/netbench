@@ -38,15 +38,6 @@ typedef enum {
 } run_phase_t;
 
 typedef enum {
-    CONN_CONNECTING,
-    CONN_READY,
-    CONN_WRITING,
-    CONN_READING_HEADER,
-    CONN_READING_PAYLOAD,
-    CONN_CLOSED
-} conn_state_t;
-
-typedef enum {
     ERROR_CONNECT,
     ERROR_IO,
     ERROR_PROTOCOL,
@@ -100,7 +91,6 @@ typedef struct connection {
     struct worker *worker;
     uint32_t index;
     int fd;
-    conn_state_t state;
     bool connected;
     /* Event interest last registered, so unchanged interest costs no call. */
     unsigned interest;
@@ -115,7 +105,6 @@ typedef struct connection {
     size_t pending_capacity;
     size_t pending_head;
     size_t pending_count;
-    uint64_t outstanding_bytes;
 
     bool send_active;
     size_t send_offset;
@@ -188,6 +177,8 @@ typedef struct worker {
 
     counters_t run_totals;
     interval_t *intervals;
+    interval_t *current_interval;
+    uint64_t interval_end_ns;
     uint64_t eagain_writes;
     uint64_t cpu_start_ns;
     uint64_t cpu_end_ns;

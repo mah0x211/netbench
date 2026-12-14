@@ -18,59 +18,19 @@
 #define PREFLIGHT_ROUNDS 8U
 
 static bool
-phase_allows_new_request(const worker_t *worker, uint64_t now_ns)
-{
-    switch (worker->phase) {
-    case PHASE_PREFLIGHT:
-        return true;
-    case PHASE_WARMUP:
-    case PHASE_MEASURE:
-        return now_ns >= worker->run->warmup_start_ns &&
-            now_ns < worker->run->measurement_end_ns;
-    case PHASE_CONNECT:
-    case PHASE_DRAIN:
-    case PHASE_DONE:
-        return false;
-    }
-    return false;
-}
-
-static bool
 connection_can_issue(const connection_t *connection)
 {
     const worker_t *worker = connection->worker;
 
+    /* Capacity is one request for rr and window / message_size for stream. */
     if (!connection->connected || connection->send_active ||
-        run_failed(worker->run) ||
-        !phase_allows_new_request(worker, monotonic_ns())) {
+        connection->pending_count >= connection->pending_capacity) {
         return false;
     }
-    if (worker->phase == PHASE_PREFLIGHT &&
-        connection->preflight_sent >= PREFLIGHT_ROUNDS) {
-        return false;
+    if (worker->phase == PHASE_PREFLIGHT) {
+        return connection->preflight_sent < PREFLIGHT_ROUNDS;
     }
-    if (worker->run->config.mode == MODE_RR) {
-        return connection->pending_count == 0;
-    }
-    return connection->pending_count < connection->pending_capacity &&
-        connection->outstanding_bytes <= worker->run->config.window -
-            worker->run->message_size;
-}
-
-static void
-connection_refresh_state(connection_t *connection)
-{
-    if (!connection->connected) {
-        connection->state = CONN_CONNECTING;
-    } else if (connection->send_active) {
-        connection->state = CONN_WRITING;
-    } else if (connection->pending_count == 0) {
-        connection->state = CONN_READY;
-    } else if (connection->response_header_have < NBP_HDR_LEN) {
-        connection->state = CONN_READING_HEADER;
-    } else {
-        connection->state = CONN_READING_PAYLOAD;
-    }
+    return worker->phase == PHASE_WARMUP || worker->phase == PHASE_MEASURE;
 }
 
 void
@@ -84,6 +44,7 @@ connection_update_interest(connection_t *connection)
     if (!connection->connected) {
         events = EV_WRITE;
     } else {
+        /* The write attempt checks the deadline against a fresh timestamp. */
         events = EV_READ;
         if (connection->send_active || connection_can_issue(connection)) {
             events |= EV_WRITE;
@@ -111,34 +72,27 @@ connection_pending_tail(connection_t *connection)
 }
 
 static pending_request_t *
-connection_pending_head(connection_t *connection)
-{
-    if (connection->pending_count == 0) {
-        return NULL;
-    }
-    return &connection->pending[connection->pending_head];
-}
-
-static int
 connection_prepare_request(connection_t *connection)
 {
     worker_t *worker = connection->worker;
     const run_t *run = worker->run;
+    uint32_t payload_size = run->config.payload_size;
     pending_request_t *request;
     size_t tail;
     uint64_t id;
-    uint8_t payload_base;
 
     if (connection->sequence >= (UINT64_C(1) << 40)) {
         worker_fail(worker, ERROR_IO, "connection %u: request sequence exhausted",
                     connection->index);
-        return -1;
+        return NULL;
     }
     id = ((uint64_t)connection->index << 40) | connection->sequence;
     connection->sequence++;
 
-    tail = (connection->pending_head + connection->pending_count) %
-        connection->pending_capacity;
+    tail = connection->pending_head + connection->pending_count;
+    if (tail >= connection->pending_capacity) {
+        tail -= connection->pending_capacity;
+    }
     request = &connection->pending[tail];
     request->id = id;
     request->start_ns = 0;
@@ -146,19 +100,15 @@ connection_prepare_request(connection_t *connection)
     request->full_validation = request->preflight ||
         run->config.validate == VALIDATE_FULL;
     connection->pending_count++;
-    connection->outstanding_bytes += run->message_size;
     if (request->preflight) {
         connection->preflight_sent++;
     }
 
-    nbp_encode_hdr(connection->send_header, run->config.payload_size, id);
-    payload_base = nbp_payload_byte(id, 0);
-    connection->send_payload = run->config.payload_size == 0 ? NULL :
-        run->payload_templates + (size_t)payload_base * run->config.payload_size;
-    connection->send_offset = 0;
+    nbp_encode_hdr(connection->send_header, payload_size, id);
+    connection->send_payload = payload_size == 0 ? NULL :
+        run->payload_templates + (size_t)nbp_payload_byte(id, 0) * payload_size;
     connection->send_active = true;
-    connection_refresh_state(connection);
-    return 0;
+    return request;
 }
 
 static ssize_t
@@ -197,6 +147,7 @@ connection_write(connection_t *connection)
 
     while (!run_failed(run) && written_this_call < IO_BUDGET) {
         pending_request_t *request;
+        size_t offset = connection->send_offset;
         uint64_t attempt_ns;
         ssize_t written;
 
@@ -204,33 +155,34 @@ connection_write(connection_t *connection)
             if (!connection_can_issue(connection)) {
                 break;
             }
-            if (connection_prepare_request(connection) != 0) {
+            request = connection_prepare_request(connection);
+            if (request == NULL) {
                 break;
             }
+        } else {
+            request = connection_pending_tail(connection);
         }
 
-        request = connection_pending_tail(connection);
+        /* Check the deadline at the write, using the same time for latency. */
         attempt_ns = monotonic_ns();
-        if (connection->send_offset == 0 &&
-            !phase_allows_new_request(worker, attempt_ns)) {
-            /* The deadline may have passed since preparing this request.
-             * Leave it for the drain transition to discard. */
+        if (offset == 0 && !request->preflight &&
+            (attempt_ns < run->warmup_start_ns ||
+             attempt_ns >= run->measurement_end_ns)) {
+            /* Leave the unsent request for the drain transition to discard. */
             break;
         }
         written = connection_write_once(connection);
         if (written > 0) {
-            if (request->start_ns == 0) {
+            if (offset == 0) {
                 request->start_ns = attempt_ns;
             }
-            connection->send_offset += (size_t)written;
+            connection->send_offset = offset + (size_t)written;
             written_this_call += (size_t)written;
             if (connection->send_offset == run->message_size) {
                 worker->run_totals.messages++;
                 worker->run_totals.bytes_out += run->message_size;
                 connection->send_active = false;
                 connection->send_offset = 0;
-                connection->send_payload = NULL;
-                connection_refresh_state(connection);
             }
             continue;
         }
@@ -250,27 +202,26 @@ connection_write(connection_t *connection)
                     written == 0 ? "zero-length write" : strerror(errno));
         break;
     }
-    connection_refresh_state(connection);
 }
 
 static void
 connection_pop_response(connection_t *connection, uint64_t completed_ns)
 {
     worker_t *worker = connection->worker;
-    pending_request_t completed = *connection_pending_head(connection);
+    const pending_request_t *completed =
+        &connection->pending[connection->pending_head];
 
-    worker_response_completed(worker, connection, &completed, completed_ns);
-    if (completed.preflight &&
+    worker_response_completed(worker, connection, completed, completed_ns);
+    if (completed->preflight &&
         ++connection->preflight_completed == PREFLIGHT_ROUNDS) {
         worker->preflight_count++;
     }
-    connection->pending_head =
-        (connection->pending_head + 1) % connection->pending_capacity;
+    if (++connection->pending_head == connection->pending_capacity) {
+        connection->pending_head = 0;
+    }
     connection->pending_count--;
-    connection->outstanding_bytes -= worker->run->message_size;
     connection->response_header_have = 0;
     connection->response_payload_have = 0;
-    connection_refresh_state(connection);
 }
 
 static bool
@@ -278,10 +229,10 @@ connection_check_response_header(connection_t *connection)
 {
     worker_t *worker = connection->worker;
     uint32_t payload_size = worker->run->config.payload_size;
-    pending_request_t *request = connection_pending_head(connection);
+    const pending_request_t *request;
     nbp_hdr_t header;
 
-    if (request == NULL) {
+    if (connection->pending_count == 0) {
         worker_fail(worker, ERROR_PROTOCOL,
                     "connection %u: response arrived with no outstanding request",
                     connection->index);
@@ -292,6 +243,7 @@ connection_check_response_header(connection_t *connection)
                     "connection %u: invalid response header", connection->index);
         return false;
     }
+    request = &connection->pending[connection->pending_head];
     if (header.id != request->id || header.len != payload_size) {
         worker_fail(worker, ERROR_PROTOCOL,
                     "connection %u: response header mismatch: expected id=%llu "
@@ -315,7 +267,7 @@ connection_consume(connection_t *connection, const uint8_t *data, size_t size,
     uint32_t payload_size = worker->run->config.payload_size;
 
     while (size > 0 && !run_failed(worker->run)) {
-        pending_request_t *request;
+        const pending_request_t *request;
         size_t take;
 
         if (connection->response_header_have < NBP_HDR_LEN) {
@@ -341,7 +293,8 @@ connection_consume(connection_t *connection, const uint8_t *data, size_t size,
             continue;
         }
 
-        request = connection_pending_head(connection);
+        /* The header check confirmed there is a pending request. */
+        request = &connection->pending[connection->pending_head];
         take = payload_size - connection->response_payload_have;
         if (take > size) {
             take = size;
@@ -412,7 +365,6 @@ connection_read(connection_t *connection)
                     strerror(errno));
         break;
     }
-    connection_refresh_state(connection);
 }
 
 static void
@@ -435,7 +387,6 @@ connection_finish_connect(connection_t *connection)
         return;
     }
     connection->connected = true;
-    connection->state = CONN_READY;
     connection->worker->connected_count++;
     connection->worker->last_progress_ns = monotonic_ns();
     connection_update_interest(connection);
@@ -459,11 +410,7 @@ connection_handle_event(connection_t *connection, unsigned events)
     /* Send the next request at once instead of waiting for another
      * readiness event: in rr mode a response is followed by a new request
      * on the same connection. */
-    if (!run_failed(connection->worker->run) &&
-        ((events & EV_WRITE) != 0 || connection->send_active ||
-         connection_can_issue(connection))) {
-        connection_write(connection);
-    }
+    connection_write(connection);
     connection_update_interest(connection);
 }
 
@@ -477,11 +424,8 @@ connection_stop_issuing(connection_t *connection)
             connection->preflight_sent--;
         }
         connection->pending_count--;
-        connection->outstanding_bytes -= connection->worker->run->message_size;
         connection->send_active = false;
-        connection->send_payload = NULL;
     }
-    connection_refresh_state(connection);
     connection_update_interest(connection);
 }
 
@@ -589,7 +533,6 @@ open_one_connection(worker_t *worker, connection_t *connection,
 
         connection->fd = fd;
         connection->connected = result == 0;
-        connection->state = result == 0 ? CONN_READY : CONN_CONNECTING;
         connection->interest = result == 0 ? EV_READ : EV_WRITE;
         if (ev_add(worker->ev, fd, connection->interest, connection) != 0) {
             last_error = errno;
@@ -667,7 +610,6 @@ connections_open(worker_t *worker)
         connection->worker = worker;
         connection->index = worker->index + i * run->thread_count;
         connection->fd = -1;
-        connection->state = CONN_CONNECTING;
         worker->connections_initialized++;
 #if SIZE_MAX < UINT64_MAX
         if (capacity > (uint64_t)SIZE_MAX) {
