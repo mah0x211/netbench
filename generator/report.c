@@ -1,13 +1,6 @@
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
-
 #include "nbgen.h"
 
 #include <inttypes.h>
-#ifdef __linux__
-#include <sched.h>
-#endif
 #include <string.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -58,33 +51,23 @@ json_string(FILE *out, const char *value)
 }
 
 static void
-report_cpu_affinity(FILE *out)
+report_cpu_list(FILE *out, const int *cpus, size_t count)
 {
-#ifdef __linux__
-    cpu_set_t set;
-    int cpu;
-    bool first = true;
+    size_t i;
 
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+    if (count == 0) {
         (void)fputs("null", out);
         return;
     }
     (void)fputc('[', out);
-    for (cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-        if (CPU_ISSET(cpu, &set)) {
-            (void)fprintf(out, "%s%d", first ? "" : ",", cpu);
-            first = false;
-        }
+    for (i = 0; i < count; i++) {
+        (void)fprintf(out, "%s%d", i == 0 ? "" : ",", cpus[i]);
     }
     (void)fputc(']', out);
-#else
-    (void)fputs("null", out);
-#endif
 }
 
 void
-report_metadata(app_t *app, int send_buffer, int receive_buffer)
+report_metadata(run_t *run, int send_buffer, int receive_buffer)
 {
     struct utsname os;
     const char *sysname = "unknown";
@@ -93,7 +76,7 @@ report_metadata(app_t *app, int send_buffer, int receive_buffer)
     char start_time[32] = "1970-01-01T00:00:00Z";
     time_t wall_time = time(NULL);
     struct tm utc;
-    FILE *out = app->out;
+    FILE *out = run->out;
 
     if (uname(&os) == 0) {
         sysname = os.sysname;
@@ -120,28 +103,32 @@ report_metadata(app_t *app, int send_buffer, int receive_buffer)
 #else
     json_string(out, "unknown");
 #endif
-    (void)fputs(",\"label\":", out);
-    json_string(out, app->config.label);
+    (void)fprintf(out, ",\"threads\":%u,\"label\":", run->thread_count);
+    json_string(out, run->config.label);
     (void)fputs(",\"args\":{\"host\":", out);
-    json_string(out, app->config.host);
+    json_string(out, run->config.host);
     (void)fprintf(out, ",\"port\":%u,\"mode\":",
-                  (unsigned)app->config.port);
-    json_string(out, mode_name(app->config.mode));
+                  (unsigned)run->config.port);
+    json_string(out, mode_name(run->config.mode));
     (void)fprintf(out,
                   ",\"size\":%u,\"conns\":%u,\"window\":%" PRIu64
                   ",\"warmup\":%.9g,\"duration\":%.9g,\"interval\":%.9g,"
                   "\"timeout\":%.9g,\"validate\":",
-                  app->config.payload_size, app->config.connections,
-                  app->config.window, app->config.warmup_s,
-                  app->config.duration_s, app->config.interval_s,
-                  app->config.timeout_s);
-    json_string(out, validate_name(app->config.validate));
+                  run->config.payload_size, run->config.connections,
+                  run->config.window, run->config.warmup_s,
+                  run->config.duration_s, run->config.interval_s,
+                  run->config.timeout_s);
+    json_string(out, validate_name(run->config.validate));
     (void)fputs(",\"label\":", out);
-    json_string(out, app->config.label);
+    json_string(out, run->config.label);
     (void)fputs(",\"out\":", out);
-    json_string(out, app->config.out_path);
+    json_string(out, run->config.out_path);
     (void)fputs("},\"cpu_affinity\":", out);
-    report_cpu_affinity(out);
+    report_cpu_list(out, run->affinity_cpus, run->affinity_count);
+    (void)fputs(",\"worker_cpus\":", out);
+    report_cpu_list(out, run->affinity_cpus,
+                    run->affinity_count >= run->thread_count ?
+                    run->thread_count : 0);
     (void)fprintf(out,
                   ",\"sockopt\":{\"tcp_nodelay\":1,\"so_sndbuf\":%d,"
                   "\"so_rcvbuf\":%d},\"start_time\":",
@@ -151,11 +138,11 @@ report_metadata(app_t *app, int send_buffer, int receive_buffer)
 }
 
 void
-report_phase(app_t *app, const char *phase, uint64_t timestamp_ns)
+report_phase(run_t *run, const char *phase, uint64_t timestamp_ns)
 {
-    (void)fputs("{\"type\":\"phase\",\"phase\":", app->out);
-    json_string(app->out, phase);
-    (void)fprintf(app->out, ",\"t_ns\":%" PRIu64 "}\n", timestamp_ns);
+    (void)fputs("{\"type\":\"phase\",\"phase\":", run->out);
+    json_string(run->out, phase);
+    (void)fprintf(run->out, ",\"t_ns\":%" PRIu64 "}\n", timestamp_ns);
 }
 
 static void
@@ -169,19 +156,18 @@ report_interval_latency(FILE *out, const struct hdr_histogram *histogram)
                   hdr_max(histogram));
 }
 
-void
-report_interval(app_t *app, double elapsed_s)
+static void
+report_interval(FILE *out, double elapsed_s, const counters_t *counts,
+                const struct hdr_histogram *latency)
 {
-    FILE *out = app->out;
-
     (void)fprintf(out,
                   "{\"type\":\"interval\",\"t\":%.9g,\"messages\":%" PRIu64
                   ",\"bytes_out\":%" PRIu64 ",\"bytes_in\":%" PRIu64,
-                  elapsed_s, app->interval.messages,
-                  app->interval.bytes_out, app->interval.bytes_in);
-    if (app->config.mode == MODE_RR) {
+                  elapsed_s, counts->messages, counts->bytes_out,
+                  counts->bytes_in);
+    if (latency != NULL) {
         (void)fputs(",\"latency_ns\":", out);
-        report_interval_latency(out, app->interval_latency);
+        report_interval_latency(out, latency);
     }
     (void)fputs("}\n", out);
 }
@@ -228,15 +214,17 @@ report_histogram(FILE *out, const struct hdr_histogram *histogram)
     (void)fputc(']', out);
 }
 
-void
-report_summary(app_t *app)
+static void
+report_summary(run_t *run, const counters_t *total, const counters_t *run_totals,
+               const struct hdr_histogram *latency, uint64_t eagain_writes)
 {
-    double duration = app->config.duration_s;
-    double user_s = timeval_difference(&app->cpu_end.ru_utime,
-                                       &app->cpu_start.ru_utime);
-    double system_s = timeval_difference(&app->cpu_end.ru_stime,
-                                         &app->cpu_start.ru_stime);
-    FILE *out = app->out;
+    double duration = run->config.duration_s;
+    double user_s = timeval_difference(&run->cpu_end.ru_utime,
+                                       &run->cpu_start.ru_utime);
+    double system_s = timeval_difference(&run->cpu_end.ru_stime,
+                                         &run->cpu_start.ru_stime);
+    FILE *out = run->out;
+    uint32_t i;
 
     (void)fprintf(out,
                   "{\"type\":\"summary\","
@@ -247,15 +235,15 @@ report_summary(app_t *app)
                   ",\"bytes_out\":%" PRIu64 ",\"bytes_in\":%" PRIu64 "}"
                   ",\"msgs_per_s\":%.9g,\"mib_per_s_in\":%.9g,"
                   "\"latency_ns\":",
-                  duration, app->total.messages, app->total.bytes_out,
-                  app->total.bytes_in, app->run_totals.messages,
-                  app->run_totals.bytes_out, app->run_totals.bytes_in,
-                  (double)app->total.messages / duration,
-                  (double)app->total.bytes_in / (1024.0 * 1024.0) / duration);
-    if (app->config.mode == MODE_RR) {
-        report_summary_latency(out, app->latency);
+                  duration, total->messages, total->bytes_out,
+                  total->bytes_in, run_totals->messages,
+                  run_totals->bytes_out, run_totals->bytes_in,
+                  (double)total->messages / duration,
+                  (double)total->bytes_in / (1024.0 * 1024.0) / duration);
+    if (latency != NULL) {
+        report_summary_latency(out, latency);
         (void)fputs(",\"histogram\":", out);
-        report_histogram(out, app->latency);
+        report_histogram(out, latency);
     } else {
         (void)fputs("null,\"histogram\":null", out);
     }
@@ -263,20 +251,106 @@ report_summary(app_t *app)
                   ",\"errors\":{\"connect\":%" PRIu64
                   ",\"io\":%" PRIu64 ",\"protocol\":%" PRIu64
                   "},\"eagain_writes\":%" PRIu64 ",\"validate\":",
-                  app->connect_errors, app->io_errors,
-                  app->protocol_errors, app->eagain_writes);
-    json_string(out, validate_name(app->config.validate));
+                  run->errors[ERROR_CONNECT], run->errors[ERROR_IO],
+                  run->errors[ERROR_PROTOCOL], eagain_writes);
+    json_string(out, validate_name(run->config.validate));
     (void)fprintf(out,
-                  ",\"cpu\":{\"user_s\":%.9g,\"sys_s\":%.9g}}\n",
+                  ",\"cpu\":{\"user_s\":%.9g,\"sys_s\":%.9g},"
+                  "\"thread_cpu_s\":[",
                   user_s, system_s);
+    for (i = 0; i < run->thread_count; i++) {
+        const worker_t *worker = run->workers[i];
+        double cpu_s = (double)(worker->cpu_end_ns - worker->cpu_start_ns) /
+            1000000000.0;
+
+        (void)fprintf(out, "%s%.9g", i == 0 ? "" : ",", cpu_s);
+    }
+    (void)fputs("]}\n", out);
+}
+
+static void
+add_counts(counters_t *total, const counters_t *counts)
+{
+    total->messages += counts->messages;
+    total->bytes_out += counts->bytes_out;
+    total->bytes_in += counts->bytes_in;
 }
 
 void
-report_error(app_t *app, const char *phase, const char *message)
+report_results(run_t *run)
 {
-    (void)fputs("{\"type\":\"error\",\"phase\":", app->out);
-    json_string(app->out, phase);
-    (void)fputs(",\"message\":", app->out);
-    json_string(app->out, message);
-    (void)fputs("}\n", app->out);
+    struct hdr_histogram *latency = NULL;
+    struct hdr_histogram *interval_latency = NULL;
+    counters_t total = {0};
+    counters_t run_totals = {0};
+    uint64_t eagain_writes = 0;
+    uint64_t duration_ns = run->measurement_end_ns - run->measurement_start_ns;
+    uint64_t index = 0;
+    uint64_t elapsed_ns = 0;
+    uint32_t i;
+
+    if (run->config.mode == MODE_RR) {
+        int error = hdr_init(1, NBGEN_HISTOGRAM_MAX_NS, 3, &latency);
+
+        if (error == 0) {
+            error = hdr_init(1, NBGEN_HISTOGRAM_MAX_NS, 3, &interval_latency);
+        }
+        if (error != 0) {
+            hdr_close(latency);
+            run_fail(run, ERROR_IO, "initializing report histogram: %s",
+                     strerror(error));
+            return;
+        }
+    }
+
+    for (i = 0; i < run->thread_count; i++) {
+        const worker_t *worker = run->workers[i];
+
+        add_counts(&run_totals, &worker->run_totals);
+        eagain_writes += worker->eagain_writes;
+    }
+
+    /* Workers have joined. Merge each interval across workers, then add it
+     * to the summary. All histograms use the same range and precision. */
+    do {
+        counters_t counts = {0};
+
+        if (interval_latency != NULL) {
+            hdr_reset(interval_latency);
+        }
+        for (i = 0; i < run->thread_count; i++) {
+            const interval_t *interval = &run->workers[i]->intervals[index];
+
+            counts.messages += interval->messages;
+            if (interval->latency != NULL && interval->messages != 0) {
+                (void)hdr_add(interval_latency, interval->latency);
+            }
+        }
+        if (latency != NULL && counts.messages != 0) {
+            (void)hdr_add(latency, interval_latency);
+        }
+        counts.bytes_in = counts.bytes_out = counts.messages * run->message_size;
+        add_counts(&total, &counts);
+        elapsed_ns = add_ns(elapsed_ns, run->interval_ns);
+        report_interval(run->out, elapsed_ns < duration_ns ?
+                        (double)elapsed_ns / 1000000000.0 : run->config.duration_s,
+                        &counts, interval_latency);
+        index++;
+    } while (elapsed_ns < duration_ns && !ferror(run->out));
+
+    if (!ferror(run->out)) {
+        report_summary(run, &total, &run_totals, latency, eagain_writes);
+    }
+    hdr_close(interval_latency);
+    hdr_close(latency);
+}
+
+void
+report_error(run_t *run, const char *phase, const char *message)
+{
+    (void)fputs("{\"type\":\"error\",\"phase\":", run->out);
+    json_string(run->out, phase);
+    (void)fputs(",\"message\":", run->out);
+    json_string(run->out, message);
+    (void)fputs("}\n", run->out);
 }

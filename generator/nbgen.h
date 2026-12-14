@@ -4,6 +4,8 @@
 #include "ev.h"
 #include "hdr/hdr_histogram.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,6 +13,9 @@
 #include <sys/resource.h>
 
 #define NBGEN_HISTOGRAM_MAX_NS INT64_C(60000000000)
+#define NBGEN_MAX_HISTOGRAMS 1024
+#define NBGEN_MAX_THREADS 256
+#define NBGEN_RECV_CAPACITY (256U * 1024U)
 
 typedef enum {
     MODE_RR,
@@ -43,7 +48,8 @@ typedef enum {
 typedef enum {
     ERROR_CONNECT,
     ERROR_IO,
-    ERROR_PROTOCOL
+    ERROR_PROTOCOL,
+    ERROR_KINDS
 } error_kind_t;
 
 typedef struct {
@@ -52,6 +58,7 @@ typedef struct {
     run_mode_t mode;
     uint32_t payload_size;
     uint32_t connections;
+    uint32_t threads;
     uint64_t window;
     double warmup_s;
     double duration_s;
@@ -75,10 +82,11 @@ typedef struct {
     bool preflight;
 } pending_request_t;
 
-struct app;
+struct worker;
+struct addrinfo;
 
 typedef struct connection {
-    struct app *app;
+    struct worker *worker;
     uint32_t index;
     int fd;
     conn_state_t state;
@@ -91,6 +99,7 @@ typedef struct connection {
     uint32_t preflight_completed;
 
     pending_request_t *pending;
+    pending_request_t rr_pending;
     size_t pending_capacity;
     size_t pending_head;
     size_t pending_count;
@@ -106,67 +115,111 @@ typedef struct connection {
     uint32_t response_payload_have;
 } connection_t;
 
-typedef struct app {
+typedef struct {
+    uint64_t messages;
+    struct hdr_histogram *latency;
+} interval_t;
+
+typedef struct run {
     config_t config;
     FILE *out;
-    bool close_out;
+    uint32_t thread_count;
+    struct worker **workers;
+    int *affinity_cpus;
+    size_t affinity_count;
+    size_t affinity_mask_size;
+    struct addrinfo *addresses;
+    uint8_t *payload_templates;
+    size_t message_size;
+
+    /* The lock is needed only for the CONNECT and PREFLIGHT barriers and
+     * the coordinator's timed waits. The schedule is fixed on release
+     * from the PREFLIGHT barrier. */
+    pthread_mutex_t mutex;
+    pthread_cond_t phase_changed;
+    run_phase_t phase;
+    run_phase_t barrier_phase;
+    uint32_t workers_ready;
+    uint64_t warmup_start_ns;
+    uint64_t measurement_start_ns;
+    uint64_t measurement_end_ns;
+    uint64_t drain_deadline_ns;
+    uint64_t duration_ns;
+    uint64_t interval_ns;
+    uint64_t interval_count;
+    uint64_t timeout_ns;
+
+    struct rusage cpu_start;
+    struct rusage cpu_end;
+    atomic_bool fatal;
+    int abort_pipe[2];
+    run_phase_t fatal_phase;
+    char fatal_message[512];
+    uint64_t errors[ERROR_KINDS];
+} run_t;
+
+typedef struct worker {
+    run_t *run;
+    pthread_t thread;
+    uint32_t index;
+    uint32_t connection_count;
+    uint32_t connections_initialized;
     ev_t *ev;
     connection_t *connections;
     ev_event_t *events;
     uint32_t connected_count;
-
-    uint8_t *payload_templates;
-    size_t message_size;
+    uint32_t preflight_count;
 
     run_phase_t phase;
-    uint64_t phase_start_ns;
-    uint64_t measurement_start_ns;
-    uint64_t measurement_end_ns;
-    uint64_t next_interval_ns;
-    uint64_t drain_deadline_ns;
     /* Last connection establishment or completed response; a run with no
      * progress for config.timeout_s fails instead of waiting forever. */
     uint64_t last_progress_ns;
 
-    counters_t total;
-    counters_t interval;
     counters_t run_totals;
-    struct hdr_histogram *latency;
-    struct hdr_histogram *interval_latency;
-    struct rusage cpu_start;
-    struct rusage cpu_end;
-
+    interval_t *intervals;
     uint64_t eagain_writes;
-    uint64_t connect_errors;
-    uint64_t io_errors;
-    uint64_t protocol_errors;
+    uint64_t cpu_start_ns;
+    uint64_t cpu_end_ns;
 
-    bool fatal;
-    char fatal_message[512];
-} app_t;
+    /* Responses are read in bulk and split in user space. */
+    uint8_t receive_buffer[NBGEN_RECV_CAPACITY];
+} worker_t;
+
+static inline bool
+run_failed(const run_t *run)
+{
+    return atomic_load_explicit(&run->fatal, memory_order_relaxed);
+}
 
 uint64_t monotonic_ns(void);
+uint64_t add_ns(uint64_t start, uint64_t delta);
 const char *phase_name(run_phase_t phase);
 const char *mode_name(run_mode_t mode);
 const char *validate_name(validate_mode_t validate);
 
-void app_fail(app_t *app, error_kind_t kind, const char *format, ...);
-void app_response_completed(app_t *app, connection_t *connection,
-                            const pending_request_t *request,
-                            uint64_t completed_ns);
+void run_fail(run_t *run, error_kind_t kind, const char *format, ...);
+void worker_fail(worker_t *worker, error_kind_t kind, const char *format, ...);
+void worker_response_completed(worker_t *worker,
+                               const pending_request_t *request,
+                               uint64_t completed_ns);
+void *worker_run(void *argument);
+void worker_cleanup(worker_t *worker);
 
-int connections_open(app_t *app);
-void connections_close(app_t *app);
+int affinity_setup(run_t *run);
+int worker_pin(worker_t *worker);
+
+int connection_setup(run_t *run);
+void connection_cleanup(run_t *run);
+int connections_open(worker_t *worker);
+void connections_close(worker_t *worker);
 void connection_handle_event(connection_t *connection, unsigned events);
 void connection_update_interest(connection_t *connection);
 void connection_stop_issuing(connection_t *connection);
-bool connections_preflight_complete(const app_t *app);
-bool connections_drained(const app_t *app);
+bool connections_drained(const worker_t *worker);
 
-void report_metadata(app_t *app, int send_buffer, int receive_buffer);
-void report_phase(app_t *app, const char *phase, uint64_t timestamp_ns);
-void report_interval(app_t *app, double elapsed_s);
-void report_summary(app_t *app);
-void report_error(app_t *app, const char *phase, const char *message);
+void report_metadata(run_t *run, int send_buffer, int receive_buffer);
+void report_phase(run_t *run, const char *phase, uint64_t timestamp_ns);
+void report_results(run_t *run);
+void report_error(run_t *run, const char *phase, const char *message);
 
 #endif

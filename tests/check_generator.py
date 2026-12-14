@@ -3,14 +3,15 @@
 
   check_generator.py NBGEN TARGET VARIANT
 
-Runs short rr and stream measurements against TARGET:VARIANT (a control target
-that reports statistics), checks the shape of the NDJSON output, and requires
-the server's counters to equal the generator's totals. Then checks that nbgen
-fails with an error record against servers that corrupt or reorder replies,
+Runs short rr measurements with one and four workers and a stream measurement
+against TARGET:VARIANT (a control target that reports statistics). Checks the
+NDJSON output and requires server counters to equal each run's totals. Then
+checks that nbgen reports errors against servers that corrupt or reorder replies,
 and that it rejects bad arguments. A server that stops replying must make nbgen
 fail after its progress timeout instead of waiting forever.
 """
 import json
+import math
 import os
 import signal
 import subprocess
@@ -44,34 +45,66 @@ def run_nbgen(nbgen, port, extra):
     return proc.returncode, records, proc.stderr
 
 
-def check_records(records, mode):
+def nonnegative_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def check_records(records, mode, threads, interval_ends):
     kinds = [r.get('type') for r in records]
     if not kinds or kinds[0] != 'metadata' or kinds[-1] != 'summary':
         raise Failure('expected metadata first and summary last: %s' % kinds)
-    try:
-        start = kinds.index('phase')
-    except ValueError:
-        raise Failure('no phase records')
-    phases = [r['phase'] for r in records if r.get('type') == 'phase']
+    if records[0].get('threads') != threads:
+        raise Failure('expected %d effective threads' % threads)
+    cpus = records[0].get('worker_cpus')
+    if 'worker_cpus' not in records[0] or (cpus is not None and (
+            not isinstance(cpus, list) or len(cpus) != threads or not all(
+                type(cpu) is int and cpu >= 0 for cpu in cpus) or
+            len(set(cpus)) != threads)):
+        raise Failure('invalid worker CPU assignments: %s' % cpus)
+    phases = [r['phase'] for r in records[1:3] if r.get('type') == 'phase']
     if phases != ['measure_start', 'measure_end']:
         raise Failure('unexpected phase records: %s' % phases)
-    if 'interval' not in kinds[start:]:
-        raise Failure('no interval records')
+    duration_ns = records[2]['t_ns'] - records[1]['t_ns']
+    if duration_ns != round(interval_ends[-1] * 1e9):
+        raise Failure('phase timestamps do not match the measurement duration')
+    intervals = records[3:-1]
+    if (kinds[3:-1] != ['interval'] * len(interval_ends) or
+            tuple(r['t'] for r in intervals) != interval_ends):
+        raise Failure('expected intervals ending at %s after measure_end'
+                      % (interval_ends,))
     summary = records[-1]
     if summary.get('messages', 0) <= 0:
         raise Failure('no messages counted: %s' % summary)
+    cpu = summary.get('thread_cpu_s')
+    if not isinstance(cpu, list) or len(cpu) != threads or not all(
+            nonnegative_number(s) for s in cpu) or not any(cpu):
+        raise Failure('invalid per-thread CPU time: %s' % cpu)
     totals = summary.get('totals') or {}
     for key in ('messages', 'bytes_out', 'bytes_in'):
         if totals.get(key, -1) < summary.get(key, 0):
             raise Failure('totals.%s smaller than the measured count' % key)
-    if mode == 'rr' and not summary.get('latency_ns'):
-        raise Failure('rr summary without latency')
+        if sum(r[key] for r in intervals) != summary[key]:
+            raise Failure('interval %s do not sum to the measured count' % key)
+    if mode == 'rr':
+        latency = summary.get('latency_ns') or {}
+        if latency.get('count') != summary['messages']:
+            raise Failure('rr summary latency count differs from messages')
+        if any(not r.get('latency_ns') for r in intervals):
+            raise Failure('rr interval without latency')
+        histogram = summary.get('histogram')
+        if not isinstance(histogram, list) or \
+                sum(count for _, count in histogram) != summary['messages']:
+            raise Failure('rr summary histogram count differs from messages')
+        interval_max = max(r['latency_ns']['max'] for r in intervals)
+        if latency.get('max') != interval_max:
+            raise Failure('rr summary and interval latency maxima differ')
     if mode == 'stream' and summary.get('latency_ns') is not None:
         raise Failure('stream summary with latency')
     return totals
 
 
-def check_against_target(nbgen, target, variant):
+def check_target_run(nbgen, target, variant, mode, threads, extra,
+                     interval_ends=(0.25, 0.5)):
     port = free_port('127.0.0.1')
     env = dict(os.environ, NETBENCH_HOST='127.0.0.1',
                NETBENCH_PORT=str(port), NETBENCH_STATS='1')
@@ -82,35 +115,43 @@ def check_against_target(nbgen, target, variant):
     try:
         if not conformance.wait_ready('127.0.0.1', port, 10):
             raise Failure('%s:%s not ready' % (target, variant))
-        sent = {'messages': READY_MESSAGES, 'bytes_out': READY_BYTES,
-                'bytes_in': READY_BYTES}
-        runs = (('rr', ['--mode', 'rr', '--size', '1000', '--conns', '4']),
-                ('stream', ['--mode', 'stream', '--size', '16384']))
-        for mode, extra in runs:
-            status, records, stderr = run_nbgen(nbgen, port, extra)
-            if status != 0:
-                raise Failure('%s exited %d: %s %s'
-                              % (mode, status, records[-1:], stderr))
-            totals = check_records(records, mode)
-            for key in sent:
-                sent[key] += totals[key]
-            print('ok   nbgen %s' % mode)
+        status, records, stderr = run_nbgen(nbgen, port,
+                                           ['--mode', mode] + extra)
+        if status != 0:
+            raise Failure('%s exited %d: %s %s'
+                          % (mode, status, records[-1:], stderr))
+        totals = check_records(records, mode, threads, interval_ends)
         server.send_signal(signal.SIGTERM)
         _, stderr = server.communicate(timeout=5)
         stats = parse_stats(stderr)
         if stats is None:
             raise Failure('no server statistics')
-        expect = {'messages': sent['messages'], 'bytes_in': sent['bytes_out'],
-                  'bytes_out': sent['bytes_in']}
+        expect = {'messages': totals['messages'] + READY_MESSAGES,
+                  'bytes_in': totals['bytes_out'] + READY_BYTES,
+                  'bytes_out': totals['bytes_in'] + READY_BYTES}
         diff = {k: (stats[k], v) for k, v in expect.items() if stats[k] != v}
         if diff:
             raise Failure('server counters differ from nbgen totals '
                           '(server, nbgen): %s' % diff)
-        print('ok   server counters equal nbgen totals')
+        print('ok   nbgen %s with %d worker(s), server counters equal totals'
+              % (mode, threads))
     finally:
         if server.poll() is None:
             server.kill()
             server.wait()
+
+
+def check_against_target(nbgen, target, variant):
+    for threads in (1, 4):
+        check_target_run(nbgen, target, variant, 'rr', threads,
+                         ['--size', '1000', '--conns', '16',
+                          '--threads', str(threads)])
+    check_target_run(nbgen, target, variant, 'stream', 1,
+                     ['--size', '16384', '--threads', '4'])
+
+    check_target_run(nbgen, target, variant, 'rr', 1,
+                     ['--size', '64', '--duration', '0.9', '--interval', '0.3'],
+                     interval_ends=(0.3, 0.6, 0.9))
 
 
 def check_faults(nbgen):
@@ -119,11 +160,12 @@ def check_faults(nbgen):
     # rr exercises the progress timeout while pipelined stream detects the
     # reordering itself.
     cases = (
-        ('corrupt', ['--mode', 'rr', '--size', '64', '--conns', '2'], ''),
+        ('corrupt', ['--mode', 'rr', '--size', '64', '--conns', '2',
+                     '--threads', '2'], ''),
         ('badlen', ['--mode', 'rr', '--size', '64', '--conns', '2'], ''),
         ('reorder', ['--mode', 'stream', '--size', '64'], ''),
-        ('reorder', ['--mode', 'rr', '--size', '64', '--timeout', '1'],
-         'no progress'),
+        ('reorder', ['--mode', 'rr', '--size', '64', '--conns', '2',
+                     '--threads', '2', '--timeout', '1'], 'no progress'),
     )
     for mode, extra, expect in cases:
         server = subprocess.Popen(
@@ -134,6 +176,7 @@ def check_faults(nbgen):
             status, records, _ = run_nbgen(nbgen, port, extra)
             last = records[-1] if records else {}
             if status != 1 or last.get('type') != 'error' or \
+                    sum(r.get('type') == 'error' for r in records) != 1 or \
                     expect not in last.get('message', ''):
                 raise Failure('%s server with %s: expected exit 1 with an '
                               'error record, got %d %s'
@@ -147,7 +190,13 @@ def check_faults(nbgen):
 def check_usage(nbgen):
     for args in (['--mode', 'bogus', '--port', '1'],
                  ['--mode', 'rr'],
-                 ['--mode', 'rr', '--port', '1', '--size', '65537']):
+                 ['--mode', 'rr', '--port', '1', '--size', '65537'],
+                 ['--mode', 'rr', '--port', '1', '--size', '64',
+                  '--threads', '0'],
+                 # Two workers would preallocate 1026 interval histograms.
+                 ['--mode', 'rr', '--port', '1', '--size', '64',
+                  '--threads', '2', '--conns', '2', '--duration', '513',
+                  '--interval', '1']):
         proc = subprocess.run([nbgen] + args, capture_output=True, text=True)
         if proc.returncode != 2:
             raise Failure('arguments %s: expected exit 2, got %d'

@@ -25,7 +25,7 @@ make build     # build the generator, the targets and their checks
 make check     # check the codec, the generator and every target
 make list      # list target variants available on this platform
 
-python3 runner/netbench.py run --server-cpu 4 --gen-cpu 2
+python3 runner/netbench.py run --server-cpu 4 --gen-cpu 2,3
 python3 runner/netbench.py report results/<timestamp>
 ```
 
@@ -33,8 +33,16 @@ python3 runner/netbench.py report results/<timestamp>
 size and connection count. Defaults: mode `rr`, sizes 64, 1024, 16384 and 65536
 bytes, 1, 16 and 256 connections, 2 s warmup, 3 s measurement and 5
 repetitions; add `--modes rr,stream` to include `stream`, which uses one
-connection. See `netbench.py run --help` for the options. Results go to `results/<timestamp>/runs.ndjson`, with the raw
-`nbgen` output of each measurement next to it.
+connection. The generator starts at most one thread per connection and
+divides the connections among its threads. The requested thread count defaults
+to one per CPU in `--gen-cpu`, or one if no list is given. `--gen-threads`
+overrides that default. On Linux the generator pins each thread to its own CPU
+when the CPU list has at least as many CPUs as threads. With `taskset`
+available, the runner requires both CPU lists when using either, keeps the
+lists disjoint, and limits `--gen-threads` to the number of CPUs in
+`--gen-cpu`. See `netbench.py run --help` for the options. Results go to
+`results/<timestamp>/runs.ndjson`, with the raw `nbgen` output of each
+measurement next to it.
 
 ## What is measured
 
@@ -79,19 +87,23 @@ repetitions.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, or a server that reports statistics disagrees with the
-generator's totals. When the generator itself saturates (90 % CPU or more) it
-measures itself rather than the server: such runs are invalid for subject
-targets, and are kept but marked "gen-bound" for control targets, where they
-show the generator's ceiling.
+generator's totals. When a generator thread saturates (90 % CPU or
+more), the generator measures itself rather than the server: such runs are
+invalid for subject targets, and are kept but marked "gen-bound" for control
+targets, where they show the generator's ceiling.
 
 ## Measurement conditions
 
 Results are comparable only when they come from the same machine and the same
-session. To compare two versions of an implementation, measure both in one run
+session, with the same generator CPUs and threads. Over loopback the server's
+CPU time also includes work done on behalf of the generator, and how much
+depends on how the generator runs, so keep `--gen-cpu` and `--gen-threads`
+fixed across a comparison. To compare two versions of an implementation, measure both in one run
 instead of comparing against stored numbers.
 
 For results worth publishing, use a dedicated Linux machine or VM: pin the
-server and the generator to different physical cores (not SMT siblings), fix
+server and the generator to different physical cores (not SMT siblings), give
+the generator enough cores that none of its threads saturates, fix
 the CPU frequency, keep other workloads off the machine, and record the
 conditions. On macOS threads cannot be pinned to cores, so results there are
 indicative only. All measurements run over loopback: they compare runtimes and
