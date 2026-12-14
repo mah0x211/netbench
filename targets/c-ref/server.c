@@ -35,8 +35,18 @@ typedef struct {
 
 struct connection {
     int fd;
-    unsigned interest;
+    unsigned interest; /* registered directions (level-triggered only) */
     bool closed;
+    /*
+     * Whether a read or a write may make progress. They are set when the
+     * loop reports the direction ready and cleared when the direction is
+     * exhausted, so with edge-triggered notification they carry readiness
+     * from one report to the next.
+     */
+    bool readable;
+    bool writable;
+    /* The peer closed or an error is pending: read until EOF or EAGAIN. */
+    bool hung_up;
     connection_t *previous;
     connection_t *next;
     connection_t *dead_next;
@@ -55,6 +65,17 @@ struct connection {
 
 static volatile sig_atomic_t stop_requested;
 static char listener_tag;
+
+/*
+ * Connections are registered once for both directions, edge-triggered, when
+ * the backend supports it, as event-driven servers usually do; otherwise
+ * (poll) the registration follows what the connection waits for. With
+ * epoll a short read or write on a stream socket shows that the direction
+ * is exhausted; kqueue gives no such guarantee, so there the direction is
+ * used until it fails with EAGAIN.
+ */
+static bool edge_triggered;
+static bool short_io_exhausts;
 
 static void
 handle_signal(int signum)
@@ -273,8 +294,9 @@ next_message(const connection_t *connection)
 }
 
 typedef enum {
-    IO_DONE,
-    IO_WAIT,
+    IO_DONE,  /* the call transferred what was asked */
+    IO_SHORT, /* the call transferred less than was asked */
+    IO_WAIT,  /* the call failed with EAGAIN */
     IO_CLOSE,
 } io_result_t;
 
@@ -293,8 +315,7 @@ write_response(connection_t *connection, stats_t *stats)
             stats->bytes_out += (uint64_t)count;
             connection->response_sent += (size_t)count;
             if (connection->response_sent < connection->response_len) {
-                /* A short write means the send buffer is full. */
-                return IO_WAIT;
+                return IO_SHORT;
             }
             connection->start += connection->response_len;
             connection->response_len = 0;
@@ -313,8 +334,7 @@ write_response(connection_t *connection, stats_t *stats)
 
 /* Read at most recv_size bytes with one read call. */
 static io_result_t
-read_more(connection_t *connection, size_t recv_size, bool *drained,
-          stats_t *stats)
+read_more(connection_t *connection, size_t recv_size, stats_t *stats)
 {
     size_t wanted;
 
@@ -340,11 +360,7 @@ read_more(connection_t *connection, size_t recv_size, bool *drained,
         if (count > 0) {
             stats->bytes_in += (uint64_t)count;
             connection->received += (size_t)count;
-            /* A short read means the receive queue is empty: stop reading
-             * until the next readiness event instead of paying a read call
-             * that only returns EAGAIN. */
-            *drained = (size_t)count < wanted;
-            return IO_DONE;
+            return (size_t)count < wanted ? IO_SHORT : IO_DONE;
         }
         if (count < 0 && errno == EINTR && !stop_requested) {
             continue;
@@ -366,17 +382,34 @@ static bool
 service_connection(ev_t *ev, connection_t *connection, unsigned events,
                    size_t recv_size, stats_t *stats)
 {
-    bool may_read = (events & EV_READ) != 0;
     unsigned interest;
+
+    if (edge_triggered) {
+        /* Readiness persists until a call shows the direction exhausted. */
+        connection->readable |= (events & EV_READ) != 0;
+        connection->writable |= (events & EV_WRITE) != 0;
+        connection->hung_up |= (events & EV_HUP) != 0;
+    } else {
+        /* Write interest is registered only while a write is blocked, so a
+         * report for anything else leaves the connection writable. */
+        connection->readable = (events & EV_READ) != 0;
+        connection->writable = true;
+    }
 
     while (!stop_requested) {
         if (connection->response_len != 0) {
-            io_result_t result = write_response(connection, stats);
+            io_result_t result;
 
+            if (!connection->writable) {
+                break;
+            }
+            result = write_response(connection, stats);
             if (result == IO_CLOSE) {
                 return false;
             }
-            if (result == IO_WAIT) {
+            if (result == IO_WAIT ||
+                (result == IO_SHORT && short_io_exhausts)) {
+                connection->writable = false;
                 break;
             }
             continue;
@@ -396,24 +429,29 @@ service_connection(ev_t *ev, connection_t *connection, unsigned events,
             }
         }
 
-        if (!may_read) {
+        if (!connection->readable) {
             break;
         }
         {
-            bool drained = false;
-            io_result_t result = read_more(connection, recv_size, &drained,
-                                           stats);
+            io_result_t result = read_more(connection, recv_size, stats);
 
             if (result == IO_CLOSE) {
                 return false;
             }
-            if (result == IO_WAIT) {
-                break;
+            /* Stopping at a short read saves a read call that would only
+             * fail with EAGAIN, unless the close of the peer is still to be
+             * read: it is reported once, maybe with the last data. */
+            if (result == IO_WAIT ||
+                (result == IO_SHORT && short_io_exhausts &&
+                 !connection->hung_up)) {
+                connection->readable = false;
             }
-            may_read = !drained;
         }
     }
 
+    if (edge_triggered) {
+        return true;
+    }
     /* Do not read further while a response is waiting to be written. */
     interest = connection->response_len != 0 ? EV_WRITE : EV_READ;
     if (interest != connection->interest) {
@@ -469,7 +507,10 @@ accept_connections(ev_t *ev, int listen_fd, connection_t **connections,
         }
         connection->fd = client_fd;
         connection->interest = EV_READ;
-        if (ev_add(ev, client_fd, EV_READ, connection) < 0) {
+        connection->writable = true;
+        if (ev_add(ev, client_fd,
+                   edge_triggered ? EV_READ | EV_WRITE | EV_EDGE : EV_READ,
+                   connection) < 0) {
             (void)close(client_fd);
             free(connection);
             continue;
@@ -538,6 +579,11 @@ main(void)
         status = 1;
         goto done;
     }
+
+    edge_triggered = ev_edge_supported() != 0;
+    /* Level-triggered loops report a direction again while it stays ready,
+     * so stopping early there costs nothing. */
+    short_io_exhausts = !edge_triggered || strcmp(ev_backend(), "epoll") == 0;
 
     listen_fd = open_listener(host, port);
     if (listen_fd < 0) {
