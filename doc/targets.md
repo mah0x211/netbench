@@ -1,0 +1,69 @@
+# Benchmark Target Contract
+
+Each benchmark server lives in `targets/<name>/`. A target provides enough
+configuration and scripts for the runner to build, start, check, and stop one
+server implementation.
+
+## Configuration
+
+`targets/<name>/config.mk` defines these variables, replacing `<name>` with the
+target name:
+
+- `<name>_PLATFORMS`: supported platforms, a subset of `linux darwin`.
+- `<name>_VARIANTS`: space-separated variant names.
+- `<name>_ROLE`: `control` or `subject`.
+- `<name>_NOTES`: free text describing deviations from the fairness rules. The
+  runner includes this text in results.
+
+Build rules may be defined directly in `config.mk` or delegated to a
+`build.sh` script.
+
+## Optional dependency scripts
+
+`setup.sh`, when present, accepts exactly one subcommand:
+
+- `check`: verify that required system dependencies are available.
+- `install`: install the required system dependencies.
+
+`fetch.sh`, when present, downloads pinned dependency revisions. It records the
+resolved revisions in `deps/.revision` and skips fetching when that file already
+matches the requested revisions. The `deps/` directory is not tracked by Git.
+
+## Running a target
+
+`run.sh <variant>` starts the selected variant. It must:
+
+- listen on the host and port from `NETBENCH_HOST` and `NETBENCH_PORT`;
+- use `exec` to run the server in the foreground, so the script PID becomes the
+  server PID used for CPU pinning and `/proc` statistics; and
+- exit within five seconds after receiving `SIGTERM`.
+
+The runner declares a target ready only after it connects and completes one
+protocol round trip with a zero-byte payload and one with a one-byte payload. If
+readiness is not established within ten seconds, the runner aborts that target.
+
+## Fairness rules
+
+Unless declared in `<name>_NOTES`, every target must:
+
+- use exactly one worker or thread to handle connections;
+- enable `TCP_NODELAY` on accepted sockets;
+- retain the default socket buffer sizes;
+- use the runtime's ordinary socket API; and
+- read a complete payload before echoing it, without `splice`, `sendfile`, or
+  equivalent zero-copy echo shortcuts.
+
+Every deviation from these rules must be stated in `<name>_NOTES`.
+
+## Optional statistics
+
+Statistics are optional for non-reference targets. A target that implements
+them must, when `NETBENCH_STATS=1`, print exactly one JSON line to standard
+error as it exits:
+
+```json
+{"netbench_stats":1,"connections":N,"messages":N,"bytes_in":N,"bytes_out":N}
+```
+
+Reference servers implement these statistics. The runner compares their counts
+with the generator counts.
