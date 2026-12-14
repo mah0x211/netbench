@@ -51,7 +51,9 @@ response with one write call. [doc/targets.md](doc/targets.md) gives the exact
 rules.
 
 Only responses completed inside the measurement window are counted. Every
-response is checked against its request.
+response header is checked against its request. Payloads are checked byte for
+byte during a short preflight on each connection, and throughout the run with
+`--validate full`.
 
 Each measurement starts a fresh server, and the order of measurements is
 shuffled in every repetition so that drift over time does not favour one

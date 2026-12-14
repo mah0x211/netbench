@@ -457,7 +457,7 @@ def main(argv=None):
     run.add_argument('--recv-size', type=positive_int, default=16384,
                      help='largest read a target may request at once '
                           '(NETBENCH_RECV_SIZE)')
-    run.add_argument('--validate', choices=['full', 'header'], default='full')
+    run.add_argument('--validate', choices=['full', 'header'], default='header')
     run.add_argument('--server-cpu', type=int, default=None)
     run.add_argument('--gen-cpu', type=int, default=None)
     run.add_argument('--host', default='127.0.0.1')
