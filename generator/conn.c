@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 #define IO_BUDGET (4U * 1024U * 1024U)
+/* Responses are read in bulk and split in user space; the generator is not a
+ * target, so it reads as much as the kernel has queued in one call. */
+#define RECV_CAPACITY (256U * 1024U)
 #define PREFLIGHT_ROUNDS 8U
 
 static bool
@@ -96,11 +99,16 @@ connection_update_interest(connection_t *connection)
             events |= EV_WRITE;
         }
     }
+    if (events == connection->interest) {
+        return;
+    }
     if (ev_mod(connection->app->ev, connection->fd, events) != 0) {
         app_fail(connection->app, ERROR_IO,
                  "connection %u: updating event interest: %s",
                  connection->index, strerror(errno));
+        return;
     }
+    connection->interest = events;
 }
 
 static pending_request_t *
@@ -245,7 +253,6 @@ connection_write(connection_t *connection)
         break;
     }
     connection_refresh_state(connection);
-    connection_update_interest(connection);
 }
 
 static void
@@ -297,81 +304,98 @@ connection_check_response_header(connection_t *connection)
     return true;
 }
 
+/*
+ * Feed received bytes to the response parser. Every response completed by
+ * these bytes is timestamped with received_ns, the time they were read.
+ */
+static bool
+connection_consume(connection_t *connection, const uint8_t *data, size_t size,
+                   uint64_t received_ns)
+{
+    app_t *app = connection->app;
+    uint32_t payload_size = app->config.payload_size;
+
+    while (size > 0 && !app->fatal) {
+        pending_request_t *request;
+        size_t take;
+
+        if (connection->response_header_have < NBP_HDR_LEN) {
+            take = NBP_HDR_LEN - connection->response_header_have;
+            if (take > size) {
+                take = size;
+            }
+            memcpy(connection->response_header +
+                       connection->response_header_have,
+                   data, take);
+            connection->response_header_have += take;
+            data += take;
+            size -= take;
+            if (connection->response_header_have < NBP_HDR_LEN) {
+                break;
+            }
+            if (!connection_check_response_header(connection)) {
+                return false;
+            }
+            if (payload_size == 0) {
+                connection_pop_response(connection, received_ns);
+            }
+            continue;
+        }
+
+        request = connection_pending_head(connection);
+        take = payload_size - connection->response_payload_have;
+        if (take > size) {
+            take = size;
+        }
+        if (request->full_validation) {
+            int mismatch = nbp_check_payload(data, (uint32_t)take, request->id,
+                                             connection->response_payload_have);
+
+            if (mismatch != 0) {
+                uint32_t offset = connection->response_payload_have +
+                    (uint32_t)mismatch - 1;
+                uint8_t actual = data[mismatch - 1];
+                uint8_t expected = nbp_payload_byte(request->id, offset);
+
+                app_fail(app, ERROR_PROTOCOL,
+                         "connection %u: payload mismatch for id=%llu "
+                         "at offset=%u: expected=%u got=%u",
+                         connection->index, (unsigned long long)request->id,
+                         offset, (unsigned)expected, (unsigned)actual);
+                return false;
+            }
+        }
+        connection->response_payload_have += (uint32_t)take;
+        data += take;
+        size -= take;
+        if (connection->response_payload_have == payload_size) {
+            connection_pop_response(connection, received_ns);
+        }
+    }
+    return !app->fatal;
+}
+
 static void
 connection_read(connection_t *connection)
 {
-    uint8_t payload[16384];
+    static uint8_t buffer[RECV_CAPACITY];
     size_t read_this_call = 0;
 
     while (!connection->app->fatal && read_this_call < IO_BUDGET) {
-        pending_request_t *request;
-        ssize_t received;
+        ssize_t received = recv(connection->fd, buffer, sizeof(buffer), 0);
 
-        if (connection->response_header_have < NBP_HDR_LEN) {
-            received = recv(connection->fd,
-                            connection->response_header +
-                                connection->response_header_have,
-                            NBP_HDR_LEN - connection->response_header_have, 0);
-            if (received > 0) {
-                connection->response_header_have += (size_t)received;
-                read_this_call += (size_t)received;
-                if (connection->response_header_have == NBP_HDR_LEN) {
-                    if (!connection_check_response_header(connection)) {
-                        break;
-                    }
-                    if (connection->app->config.payload_size == 0) {
-                        connection_pop_response(connection, monotonic_ns());
-                    } else {
-                        connection_refresh_state(connection);
-                    }
-                }
-                continue;
-            }
-        } else {
-            uint32_t remaining = connection->app->config.payload_size -
-                connection->response_payload_have;
-            size_t wanted = remaining < sizeof(payload) ? remaining :
-                sizeof(payload);
-
-            request = connection_pending_head(connection);
-            if (request == NULL) {
-                app_fail(connection->app, ERROR_PROTOCOL,
-                         "connection %u: payload arrived with no request",
-                         connection->index);
+        if (received > 0) {
+            read_this_call += (size_t)received;
+            if (!connection_consume(connection, buffer, (size_t)received,
+                                    monotonic_ns())) {
                 break;
             }
-            received = recv(connection->fd, payload, wanted, 0);
-            if (received > 0) {
-                if (request->full_validation) {
-                    int mismatch = nbp_check_payload(
-                        payload, (uint32_t)received, request->id,
-                        connection->response_payload_have);
-
-                    if (mismatch != 0) {
-                        uint32_t offset = connection->response_payload_have +
-                            (uint32_t)mismatch - 1;
-                        uint8_t actual = payload[mismatch - 1];
-                        uint8_t expected = nbp_payload_byte(request->id, offset);
-
-                        app_fail(connection->app, ERROR_PROTOCOL,
-                                 "connection %u: payload mismatch for id=%llu "
-                                 "at offset=%u: expected=%u got=%u",
-                                 connection->index,
-                                 (unsigned long long)request->id, offset,
-                                 (unsigned)expected, (unsigned)actual);
-                        break;
-                    }
-                }
-                connection->response_payload_have += (uint32_t)received;
-                read_this_call += (size_t)received;
-                if (connection->response_payload_have ==
-                    connection->app->config.payload_size) {
-                    connection_pop_response(connection, monotonic_ns());
-                }
-                continue;
+            if ((size_t)received < sizeof(buffer)) {
+                /* A short read means the receive queue is empty. */
+                break;
             }
+            continue;
         }
-
         if (received == 0) {
             app_fail(connection->app, ERROR_IO,
                      "connection %u: unexpected EOF", connection->index);
@@ -389,7 +413,6 @@ connection_read(connection_t *connection)
         break;
     }
     connection_refresh_state(connection);
-    connection_update_interest(connection);
 }
 
 static void
@@ -433,9 +456,15 @@ connection_handle_event(connection_t *connection, unsigned events)
     if ((events & EV_READ) != 0) {
         connection_read(connection);
     }
-    if (!connection->app->fatal && (events & EV_WRITE) != 0) {
+    /* Send the next request at once instead of waiting for another
+     * readiness event: in rr mode a response is followed by a new request
+     * on the same connection. */
+    if (!connection->app->fatal &&
+        ((events & EV_WRITE) != 0 || connection->send_active ||
+         connection_can_issue(connection))) {
         connection_write(connection);
     }
+    connection_update_interest(connection);
 }
 
 void
@@ -574,8 +603,8 @@ open_one_connection(app_t *app, connection_t *connection,
         connection->fd = fd;
         connection->connected = result == 0;
         connection->state = result == 0 ? CONN_READY : CONN_CONNECTING;
-        if (ev_add(app->ev, fd, result == 0 ? EV_READ : EV_WRITE,
-                   connection) != 0) {
+        connection->interest = result == 0 ? EV_READ : EV_WRITE;
+        if (ev_add(app->ev, fd, connection->interest, connection) != 0) {
             last_error = errno;
             close(fd);
             connection->fd = -1;

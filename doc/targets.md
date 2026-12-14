@@ -50,9 +50,32 @@ matches the requested revisions. The `deps/` directory is not tracked by Git.
   server PID used for CPU pinning and `/proc` statistics; and
 - exit within five seconds after receiving `SIGTERM`.
 
+The runner also sets `NETBENCH_RECV_SIZE`, described under request handling.
+A target uses 16384 when it is unset.
+
 The runner declares a target ready only after it connects and completes one
 protocol round trip with a zero-byte payload and one with a one-byte payload. If
 readiness is not established within ten seconds, the runner aborts that target.
+
+## Request handling
+
+Targets model a request/response application server, which reads into a
+bounded buffer and answers each request before taking the next. Every target
+must:
+
+- request at most `NETBENCH_RECV_SIZE` bytes in one read call, and read a
+  message larger than that with several calls;
+- handle one message at a time: when the bytes already read hold another
+  complete message, handle it without reading again, and read only when no
+  complete message is left; and
+- write each response with one write call, header and payload together from
+  one buffer or with `writev`, and write the rest after a partial write. Never
+  combine responses to several messages in one write, and do not handle the
+  next message until the current response has been written.
+
+When to stop reading and wait for the next readiness event, for example after
+a short read or only after `EAGAIN`, is up to the target: that is part of what
+is measured.
 
 ## Fairness rules
 

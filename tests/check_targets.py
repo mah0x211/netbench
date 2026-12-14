@@ -22,6 +22,9 @@ import conformance  # noqa: E402
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ash', 'ksh'}
+# The default read size, and one smaller than many messages and not a multiple
+# of the header size, so that messages span several reads.
+RECV_SIZES = (16384, 1000)
 STATS_KEYS = ('connections', 'messages', 'bytes_in', 'bytes_out')
 
 
@@ -68,11 +71,11 @@ def check_stats(stats):
         raise Failure('statistics report more bytes out than in: %s' % stats)
 
 
-def check_variant(target, variant, role):
+def check_variant(target, variant, role, recv_size):
     host = '127.0.0.1'
     port = free_port(host)
     env = dict(os.environ, NETBENCH_HOST=host, NETBENCH_PORT=str(port),
-               NETBENCH_STATS='1')
+               NETBENCH_STATS='1', NETBENCH_RECV_SIZE=str(recv_size))
     run = os.path.join(ROOT, 'targets', target, 'run.sh')
     proc = subprocess.Popen([run, variant], env=env, cwd=ROOT,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -111,13 +114,15 @@ def main(argv):
         except ValueError:
             print('bad target specification: %r' % spec, file=sys.stderr)
             return 2
-        print('== %s:%s' % (target, variant))
-        try:
-            check_variant(target, variant, role)
-            print('ok   %s:%s' % (target, variant))
-        except Failure as e:
-            failed += 1
-            print('FAIL %s:%s: %s' % (target, variant, e))
+        for recv_size in RECV_SIZES:
+            name = '%s:%s recv=%d' % (target, variant, recv_size)
+            print('== %s' % name)
+            try:
+                check_variant(target, variant, role, recv_size)
+                print('ok   %s' % name)
+            except Failure as e:
+                failed += 1
+                print('FAIL %s: %s' % (name, e))
     if not argv:
         print('no targets to check', file=sys.stderr)
         return 1

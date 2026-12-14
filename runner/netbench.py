@@ -33,6 +33,7 @@ SCHEMA = 1
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
+CGROUP_ROOT = '/sys/fs/cgroup'
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
 READY_MESSAGES = 2
 READY_BYTES = 2 * 16 + 1
@@ -135,13 +136,102 @@ def pinned(cmd, cpu):
 
 
 def proc_cpu_seconds(pid):
-    """User and system CPU seconds of pid from /proc, or None."""
+    """User and system CPU seconds of pid from /proc, or None.
+
+    These are counted in clock ticks (usually 10 ms), so over a window of a
+    few seconds they are coarse."""
     stat = read_first('/proc/%d/stat' % pid)
     if stat is None:
         return None
     fields = stat.rsplit(')', 1)[1].split()
     tick = os.sysconf('SC_CLK_TCK')
-    return {'user_s': int(fields[11]) / tick, 'sys_s': int(fields[12]) / tick}
+    user = int(fields[11]) / tick
+    system = int(fields[12]) / tick
+    return {'user_s': user, 'sys_s': system, 'total_s': user + system}
+
+
+def cgroup_cpu_seconds(path):
+    """CPU seconds of every task in the cgroup v2 at path, or None.
+
+    usage_usec is the scheduler's runtime, kept in nanoseconds and exported in
+    microseconds. The kernel splits it into user and system time in the
+    proportion of its tick samples, so the split is approximate while the
+    total is exact."""
+    try:
+        with open(os.path.join(path, 'cpu.stat')) as f:
+            values = dict(line.split() for line in f if line.strip())
+        return {'user_s': int(values['user_usec']) / 1e6,
+                'sys_s': int(values['system_usec']) / 1e6,
+                'total_s': int(values['usage_usec']) / 1e6}
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def own_cgroup():
+    """The cgroup v2 directory of this process, or None."""
+    try:
+        with open('/proc/self/cgroup') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    path = os.path.join(CGROUP_ROOT,
+                                        line[3:].strip().lstrip('/'))
+                    if os.path.exists(os.path.join(path, 'cgroup.procs')):
+                        return path
+    except OSError:
+        pass
+    return None
+
+
+def cgroup_parent(choice):
+    """Resolve --cgroup into a directory to create server cgroups in.
+
+    'auto' uses this process's own cgroup when it can create a child there,
+    and returns None otherwise; 'none' disables cgroups; any other value must
+    be a writable cgroup v2 directory."""
+    if choice == 'none' or not sys.platform.startswith('linux'):
+        return None
+    path = own_cgroup() if choice == 'auto' else choice
+    if path is None:
+        return None
+    probe = os.path.join(path, 'netbench-probe-%d' % os.getpid())
+    try:
+        os.mkdir(probe)
+        os.rmdir(probe)
+    except OSError as e:
+        if choice != 'auto':
+            raise SystemExit('cannot create a cgroup in %s: %s' % (path, e))
+        return None
+    return path
+
+
+def enter_cgroup(parent, index, pid):
+    """Create a cgroup for one server and move pid into it, or return None."""
+    if parent is None:
+        return None
+    path = os.path.join(parent, 'netbench-%d-%d' % (os.getpid(), index))
+    try:
+        os.mkdir(path)
+    except OSError:
+        return None
+    try:
+        with open(os.path.join(path, 'cgroup.procs'), 'w') as f:
+            f.write(str(pid))
+    except OSError:
+        leave_cgroup(path)
+        return None
+    return path
+
+
+def leave_cgroup(path):
+    if path is None:
+        return
+    for _ in range(50):
+        try:
+            os.rmdir(path)
+            return
+        except OSError:
+            # The exited server can take a moment to leave the cgroup.
+            time.sleep(0.01)
 
 
 def proc_peak_rss_kib(pid):
@@ -175,7 +265,7 @@ def parse_stats(stderr):
 def cpu_delta(before, after):
     if before is None or after is None:
         return None
-    return {k: round(after[k] - before[k], 3) for k in before}
+    return {k: round(after[k] - before[k], 6) for k in before}
 
 
 def run_cell(cell, args, outdir, index):
@@ -183,18 +273,30 @@ def run_cell(cell, args, outdir, index):
     host = args.host
     port = free_port(host)
     env = dict(os.environ, NETBENCH_HOST=host, NETBENCH_PORT=str(port),
-               NETBENCH_STATS='1')
+               NETBENCH_STATS='1', NETBENCH_RECV_SIZE=str(args.recv_size))
     run_sh = os.path.join(ROOT, 'targets', target, 'run.sh')
     record = {
         'type': 'cell', 'schema': SCHEMA, 'index': index, 'repeat': rep,
         'target': target, 'variant': variant, 'role': role, 'mode': mode,
-        'size': size, 'conns': conns,
+        'size': size, 'conns': conns, 'recv_size': args.recv_size,
         'server_cpu': args.server_cpu, 'gen_cpu': args.gen_cpu,
         'valid': False, 'invalid_reasons': [],
     }
     server = subprocess.Popen(pinned([run_sh, variant], args.server_cpu),
                               env=env, cwd=ROOT, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, text=True)
+    # The server is moved into its own cgroup before it is ready, long before
+    # the measurement window opens; threads it creates later stay inside.
+    cgroup = enter_cgroup(args.cgroup_parent, index, server.pid)
+    if cgroup is not None:
+        record['cpu_source'] = 'cgroup'
+        sample_cpu = lambda: cgroup_cpu_seconds(cgroup)  # noqa: E731
+    elif sys.platform.startswith('linux'):
+        record['cpu_source'] = 'proc'
+        sample_cpu = lambda: proc_cpu_seconds(server.pid)  # noqa: E731
+    else:
+        record['cpu_source'] = None
+        sample_cpu = lambda: None  # noqa: E731
     gen_path = os.path.join(outdir, 'cell-%04d.ndjson' % index)
     try:
         if not conformance.wait_ready(host, port, READY_TIMEOUT):
@@ -217,7 +319,7 @@ def run_cell(cell, args, outdir, index):
                 obj = json.loads(line)
                 kind = obj.get('type')
                 if kind == 'phase':
-                    samples[obj['phase']] = proc_cpu_seconds(server.pid)
+                    samples[obj['phase']] = sample_cpu()
                 elif kind == 'summary':
                     summary = obj
                 elif kind == 'error':
@@ -280,6 +382,7 @@ def run_cell(cell, args, outdir, index):
         if server.poll() is None:
             server.kill()
             server.wait()
+        leave_cgroup(cgroup)
 
 
 def build_cells(variants, args):
@@ -304,6 +407,11 @@ def cmd_run(args):
     if not os.access(NBGEN, os.X_OK):
         print('nbgen is not built; run make build', file=sys.stderr)
         return 2
+
+    args.cgroup_parent = cgroup_parent(args.cgroup)
+    if sys.platform.startswith('linux') and args.cgroup_parent is None:
+        print('server CPU time comes from /proc in clock ticks; '
+              'see --cgroup for nanosecond accounting', file=sys.stderr)
 
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     outdir = args.out or os.path.join(ROOT, 'results', stamp)
@@ -338,16 +446,55 @@ def cmd_run(args):
 
 # ----------------------------------------------------------------- report
 
-def quartiles(values):
-    values = sorted(values)
-    if len(values) == 1:
-        return values[0], values[0], values[0]
-    q = statistics.quantiles(values, n=4, method='inclusive')
-    return q[0], statistics.median(values), q[2]
+# Two-sided 95 % quantiles of Student's t for 1..30 degrees of freedom.
+T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262,
+        2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101,
+        2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052,
+        2.048, 2.045, 2.042)
+
+
+def t975(df):
+    if df <= len(T975):
+        return T975[df - 1]
+    # Cornish-Fisher expansion around the normal quantile.
+    z = 1.959964
+    return z + (z ** 3 + z) / (4 * df) + \
+        (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+
+
+def mean_ci(values):
+    """Mean and the half-width of its 95 % t interval relative to the mean,
+    in percent (None with fewer than two values or a zero mean)."""
+    mean = statistics.fmean(values)
+    if len(values) < 2 or mean == 0:
+        return mean, None
+    half = t975(len(values) - 1) * statistics.stdev(values) / \
+        len(values) ** 0.5
+    return mean, 100 * half / abs(mean)
 
 
 def fmt(value, digits=1):
     return '-' if value is None else ('%.*f' % (digits, value))
+
+
+def server_us_per_message(r):
+    cpu = r.get('server_cpu_measure')
+    messages = r['summary'].get('messages')
+    if not cpu or not messages:
+        return None
+    return 1e6 * cpu['total_s'] / messages
+
+
+def server_user_share(r):
+    cpu = r.get('server_cpu_measure')
+    if not cpu or cpu['user_s'] + cpu['sys_s'] <= 0:
+        return None
+    return 100 * cpu['user_s'] / (cpu['user_s'] + cpu['sys_s'])
+
+
+def latency_us(r, p):
+    lat_ns = r['summary'].get('latency_ns')
+    return lat_ns[p] / 1000 if lat_ns else None
 
 
 def cmd_report(args):
@@ -365,6 +512,7 @@ def cmd_report(args):
     host = env.get('host', {})
     print('# netbench results\n')
     revision = env.get('netbench') or {}
+    sources = {r.get('cpu_source') for r in cells if r['valid']}
     print('- host: %s %s %s, %s (%s CPUs)'
           % (host.get('sysname'), host.get('release'), host.get('machine'),
              env.get('cpu_model') or 'unknown CPU', env.get('cpu_count')))
@@ -373,47 +521,59 @@ def cmd_report(args):
                                 if revision.get('dirty') else ''))
     print('- pinning: %s' % ('taskset' if env.get('pinning') else
                              'none (values are indicative only)'))
-    print('- repetitions: %s, warmup %ss, duration %ss, seed %s\n'
-          % (env.get('args', {}).get('repeat'),
-             env.get('args', {}).get('warmup'),
-             env.get('args', {}).get('duration'), env.get('seed')))
-    print('Median with interquartile range [Q1, Q3] over valid runs. '
-          'rr latencies are closed-loop. gen % is the generator\'s CPU '
+    print('- server CPU time: %s' % (
+        'cgroup v2 cpu.stat' if sources == {'cgroup'} else
+        '/proc in clock ticks (coarse)' if sources == {'proc'} else
+        'not available' if sources <= {None} else
+        'mixed sources: %s' % ', '.join(sorted(str(x) for x in sources))))
+    run_args = env.get('args', {})
+    print('- repetitions: %s, warmup %ss, duration %ss, read size %s, '
+          'seed %s\n'
+          % (run_args.get('repeat'), run_args.get('warmup'),
+             run_args.get('duration'), run_args.get('recv_size'),
+             env.get('seed')))
+    print('Each value is the mean over valid runs, each run on a fresh '
+          'server, with the half-width of its 95 %% confidence interval as a '
+          'percentage of the mean. "!" marks a throughput or server-cost '
+          'interval wider than \u00b1%g %%: more runs are needed for that '
+          'row. server us/msg is the server\'s CPU time per message in the '
+          'measurement window, and user %% its share of user time. rr '
+          'latencies are closed-loop. gen %% is the generator\'s CPU '
           'utilisation; "gen-bound" marks control rows where the generator '
-          'saturated, so they show its ceiling rather than the server\'s.\n')
-    print('| target | mode | size | conns | valid | msgs/s | MiB/s in '
-          '| p50 us | p99 us | server CPU s | gen % |')
+          'saturated, so they show its ceiling rather than the server\'s.\n'
+          % args.ci_target)
+    print('| target | mode | size | conns | valid | msgs/s | server us/msg '
+          '| user % | p50 us | p99 us | gen % |')
     print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
     for key in sorted(groups):
         runs = groups[key]
         ok = [r for r in runs if r['valid']]
         target, variant, mode, size, conns = key
+        wide = []
 
-        def col(get, digits=1):
+        def col(get, digits=1, check=False):
             vals = [v for v in (get(r) for r in ok) if v is not None]
             if not vals:
                 return '-'
-            q1, med, q3 = quartiles(vals)
-            return '%s [%s, %s]' % (fmt(med, digits), fmt(q1, digits),
-                                    fmt(q3, digits))
-
-        def lat(r, p):
-            lat_ns = r['summary'].get('latency_ns')
-            return lat_ns[p] / 1000 if lat_ns else None
-
-        def scpu(r):
-            c = r.get('server_cpu_measure')
-            return c['user_s'] + c['sys_s'] if c else None
+            mean, half = mean_ci(vals)
+            if check and (half is None or half > args.ci_target):
+                wide.append(True)
+            if half is None:
+                return fmt(mean, digits)
+            return '%s \u00b1%s%%' % (fmt(mean, digits), fmt(half, 1))
 
         bound = any(r.get('generator_bound') for r in ok)
-        print('| %s:%s%s | %s | %d | %d | %d/%d | %s | %s | %s | %s | %s | %s |'
-              % (target, variant, ' (gen-bound)' if bound else '', mode,
-                 size, conns, len(ok), len(runs),
-                 col(lambda r: r['summary']['msgs_per_s'], 0),
-                 col(lambda r: r['summary']['mib_per_s_in']),
-                 col(lambda r: lat(r, 'p50')), col(lambda r: lat(r, 'p99')),
-                 col(scpu, 2),
-                 col(lambda r: 100 * r['generator_utilization'], 0)))
+        cols = (col(lambda r: r['summary']['msgs_per_s'], 0, check=True),
+                col(server_us_per_message, 3, check=True),
+                col(server_user_share, 0),
+                col(lambda r: latency_us(r, 'p50')),
+                col(lambda r: latency_us(r, 'p99')),
+                col(lambda r: 100 * r['generator_utilization'], 0))
+        print('| %s:%s%s%s | %s | %d | %d | %d/%d | %s | %s | %s | %s | %s '
+              '| %s |'
+              % (target, variant, ' (gen-bound)' if bound else '',
+                 ' !' if wide else '', mode, size, conns, len(ok), len(runs),
+                 *cols))
     invalid = [r for r in cells if not r['valid']]
     if invalid:
         print('\nInvalid runs:\n')
@@ -430,6 +590,13 @@ def int_list(text):
     return [int(x) for x in text.split(',') if x]
 
 
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be at least 1: %r' % text)
+    return value
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest='command', required=True)
@@ -439,23 +606,33 @@ def main(argv=None):
     run.add_argument('--targets', type=lambda s: s.split(','), default=None,
                      help='comma separated targets or target:variant')
     run.add_argument('--modes', type=lambda s: s.split(','),
-                     default=['stream', 'rr'])
+                     default=['rr'])
     run.add_argument('--sizes', type=int_list, default=[64, 1024, 16384,
                                                         65536])
     run.add_argument('--conns', type=int_list, default=[1, 16, 256],
                      help='rr connection counts (stream always uses 1)')
-    run.add_argument('--repeat', type=int, default=5)
-    run.add_argument('--warmup', type=float, default=10)
-    run.add_argument('--duration', type=float, default=30)
-    run.add_argument('--validate', choices=['full', 'header'], default='full')
+    run.add_argument('--repeat', type=positive_int, default=5)
+    run.add_argument('--warmup', type=float, default=2)
+    run.add_argument('--duration', type=float, default=3)
+    run.add_argument('--recv-size', type=positive_int, default=16384,
+                     help='largest read a target may request at once '
+                          '(NETBENCH_RECV_SIZE)')
+    run.add_argument('--validate', choices=['full', 'header'], default='header')
     run.add_argument('--server-cpu', type=int, default=None)
     run.add_argument('--gen-cpu', type=int, default=None)
+    run.add_argument('--cgroup', default='auto',
+                     help='cgroup v2 directory to create server cgroups in '
+                          '(Linux): "auto" tries this process\'s own cgroup, '
+                          '"none" reads /proc instead')
     run.add_argument('--host', default='127.0.0.1')
     run.add_argument('--seed', type=int, default=None)
     run.add_argument('--out', default=None)
 
     rep = sub.add_parser('report', help='summarise a results directory')
     rep.add_argument('dir')
+    rep.add_argument('--ci-target', type=float, default=2.5,
+                     help='mark rows whose throughput or server-cost interval '
+                          'is wider than this many percent of the mean')
 
     args = ap.parse_args(argv)
     if args.command == 'list':

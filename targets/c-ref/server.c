@@ -16,7 +16,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define BUFFER_CAPACITY (256u * 1024u)
+/* Large enough for the largest message, so one message never wraps. */
+#define BUFFER_CAPACITY ((size_t)NBP_HDR_LEN + (size_t)NBP_MAX_PAYLOAD)
+#define DEFAULT_RECV_SIZE 16384
+#define MAX_RECV_SIZE (1L << 30)
 #define EVENT_CAPACITY 256
 #define ACCEPT_LIMIT 64
 #define WAIT_TIMEOUT_MS 100
@@ -33,19 +36,20 @@ typedef struct {
 struct connection {
     int fd;
     unsigned interest;
-    bool write_waiting;
     bool closed;
     connection_t *previous;
     connection_t *next;
     connection_t *dead_next;
 
     /*
-     * The buffer is split at these marks into:
-     *   [already sent | validated, not sent | received, not validated].
+     * buffer[start, received) holds bytes not yet handled. While
+     * response_len is nonzero, the message at buffer[start] is being echoed
+     * and response_sent of its bytes have been written.
      */
-    size_t sent;
-    size_t validated;
+    size_t start;
     size_t received;
+    size_t response_len;
+    size_t response_sent;
     uint8_t buffer[BUFFER_CAPACITY];
 };
 
@@ -115,6 +119,32 @@ parse_port(const char *value)
         return -1;
     }
     return 0;
+}
+
+/* Returns the read size, DEFAULT_RECV_SIZE when unset, or -1 if invalid. */
+static long
+parse_recv_size(const char *value)
+{
+    const char *digit;
+    char *end;
+    long size;
+
+    if (value == NULL || *value == '\0') {
+        return DEFAULT_RECV_SIZE;
+    }
+    for (digit = value; *digit != '\0'; digit++) {
+        if (*digit < '0' || *digit > '9') {
+            return -1;
+        }
+    }
+    errno = 0;
+    end = NULL;
+    size = strtol(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || size < 1 ||
+        size > MAX_RECV_SIZE) {
+        return -1;
+    }
+    return size;
 }
 
 static int
@@ -220,136 +250,172 @@ free_dead_connections(connection_t *dead)
     }
 }
 
-static void
-compact_if_full(connection_t *connection)
+/*
+ * Find the next complete message. Returns its size, 0 when the buffer holds
+ * only part of one, or -1 when the header is invalid.
+ */
+static long
+next_message(const connection_t *connection)
 {
-    size_t prefix;
+    size_t available = connection->received - connection->start;
+    size_t message_size;
+    nbp_hdr_t header;
 
-    if (connection->received != BUFFER_CAPACITY || connection->sent == 0) {
-        return;
+    if (available < NBP_HDR_LEN) {
+        return 0;
     }
-    prefix = connection->sent;
-    memmove(connection->buffer, connection->buffer + prefix,
-            connection->received - prefix);
-    connection->sent = 0;
-    connection->validated -= prefix;
-    connection->received -= prefix;
+    if (nbp_decode_hdr(connection->buffer + connection->start, &header) !=
+        NBP_OK) {
+        return -1;
+    }
+    message_size = (size_t)NBP_HDR_LEN + (size_t)header.len;
+    return available < message_size ? 0 : (long)message_size;
 }
 
-static bool
-parse_messages(connection_t *connection, stats_t *stats)
-{
-    while (connection->received - connection->validated >= NBP_HDR_LEN) {
-        nbp_hdr_t header;
-        size_t message_size;
+typedef enum {
+    IO_DONE,
+    IO_WAIT,
+    IO_CLOSE,
+} io_result_t;
 
-        if (nbp_decode_hdr(connection->buffer + connection->validated,
-                           &header) != NBP_OK) {
-            return false;
-        }
-        message_size = (size_t)NBP_HDR_LEN + (size_t)header.len;
-        if (connection->received - connection->validated < message_size) {
-            break;
-        }
-        connection->validated += message_size;
-        stats->messages++;
-    }
-    return true;
-}
-
-static bool
-read_connection(connection_t *connection, stats_t *stats)
+/* Write the rest of the current response with one write call. */
+static io_result_t
+write_response(connection_t *connection, stats_t *stats)
 {
     for (;;) {
-        ssize_t count;
-
-        compact_if_full(connection);
-        if (connection->received == BUFFER_CAPACITY) {
-            break;
-        }
-
-        count = read(connection->fd, connection->buffer + connection->received,
-                     BUFFER_CAPACITY - connection->received);
-        if (count > 0) {
-            connection->received += (size_t)count;
-            stats->bytes_in += (uint64_t)count;
-            continue;
-        }
-        if (count == 0) {
-            return false;
-        }
-        if (errno == EINTR) {
-            if (stop_requested) {
-                break;
-            }
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
-        }
-        return false;
-    }
-    return parse_messages(connection, stats);
-}
-
-static bool
-write_connection(connection_t *connection, stats_t *stats)
-{
-    connection->write_waiting = false;
-    while (connection->sent < connection->validated) {
-        size_t available = connection->validated - connection->sent;
+        size_t remaining = connection->response_len - connection->response_sent;
         ssize_t count = write(connection->fd,
-                              connection->buffer + connection->sent,
-                              available);
+                              connection->buffer + connection->start +
+                                  connection->response_sent,
+                              remaining);
 
         if (count > 0) {
-            connection->sent += (size_t)count;
             stats->bytes_out += (uint64_t)count;
-            if ((size_t)count < available) {
-                connection->write_waiting = true;
-                break;
+            connection->response_sent += (size_t)count;
+            if (connection->response_sent < connection->response_len) {
+                /* A short write means the send buffer is full. */
+                return IO_WAIT;
             }
+            connection->start += connection->response_len;
+            connection->response_len = 0;
+            connection->response_sent = 0;
+            return IO_DONE;
+        }
+        if (count < 0 && errno == EINTR && !stop_requested) {
             continue;
         }
-        if (count == 0) {
-            return false;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return IO_WAIT;
         }
-        if (errno == EINTR) {
-            if (stop_requested) {
-                break;
-            }
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            connection->write_waiting = true;
-            break;
-        }
-        return false;
+        return IO_CLOSE;
     }
-    if (connection->sent == connection->received) {
-        /* Everything received has been echoed: restart at the front so the
-         * common request/response pattern never needs compaction. */
-        connection->sent = 0;
-        connection->validated = 0;
-        connection->received = 0;
-    } else {
-        compact_if_full(connection);
-    }
-    return true;
 }
 
-static bool
-update_interest(ev_t *ev, connection_t *connection)
+/* Read at most recv_size bytes with one read call. */
+static io_result_t
+read_more(connection_t *connection, size_t recv_size, bool *drained,
+          stats_t *stats)
 {
-    unsigned interest = 0;
+    size_t wanted;
 
-    if (connection->received < BUFFER_CAPACITY) {
-        interest |= EV_READ;
+    if (connection->start == connection->received) {
+        connection->start = 0;
+        connection->received = 0;
+    } else if (connection->start > 0) {
+        /* Move the partial message to the front so the whole of it fits. */
+        memmove(connection->buffer, connection->buffer + connection->start,
+                connection->received - connection->start);
+        connection->received -= connection->start;
+        connection->start = 0;
     }
-    if (connection->sent < connection->validated &&
-        connection->write_waiting) {
-        interest |= EV_WRITE;
+    wanted = BUFFER_CAPACITY - connection->received;
+    if (wanted > recv_size) {
+        wanted = recv_size;
     }
+
+    for (;;) {
+        ssize_t count = read(connection->fd,
+                             connection->buffer + connection->received, wanted);
+
+        if (count > 0) {
+            stats->bytes_in += (uint64_t)count;
+            connection->received += (size_t)count;
+            /* A short read means the receive queue is empty: stop reading
+             * until the next readiness event instead of paying a read call
+             * that only returns EAGAIN. */
+            *drained = (size_t)count < wanted;
+            return IO_DONE;
+        }
+        if (count < 0 && errno == EINTR && !stop_requested) {
+            continue;
+        }
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return IO_WAIT;
+        }
+        return IO_CLOSE;
+    }
+}
+
+/*
+ * Handle one message at a time, as a request/response server does: echo the
+ * current message with one write, take the next complete message from the
+ * buffer without reading again, and read only when no complete message is
+ * left. Messages are never coalesced into one write.
+ */
+static bool
+service_connection(ev_t *ev, connection_t *connection, unsigned events,
+                   size_t recv_size, stats_t *stats)
+{
+    bool may_read = (events & EV_READ) != 0;
+    unsigned interest;
+
+    while (!stop_requested) {
+        if (connection->response_len != 0) {
+            io_result_t result = write_response(connection, stats);
+
+            if (result == IO_CLOSE) {
+                return false;
+            }
+            if (result == IO_WAIT) {
+                break;
+            }
+            continue;
+        }
+
+        {
+            long message_size = next_message(connection);
+
+            if (message_size < 0) {
+                return false;
+            }
+            if (message_size > 0) {
+                connection->response_len = (size_t)message_size;
+                connection->response_sent = 0;
+                stats->messages++;
+                continue;
+            }
+        }
+
+        if (!may_read) {
+            break;
+        }
+        {
+            bool drained = false;
+            io_result_t result = read_more(connection, recv_size, &drained,
+                                           stats);
+
+            if (result == IO_CLOSE) {
+                return false;
+            }
+            if (result == IO_WAIT) {
+                break;
+            }
+            may_read = !drained;
+        }
+    }
+
+    /* Do not read further while a response is waiting to be written. */
+    interest = connection->response_len != 0 ? EV_WRITE : EV_READ;
     if (interest != connection->interest) {
         if (ev_mod(ev, connection->fd, interest) < 0) {
             return false;
@@ -357,23 +423,6 @@ update_interest(ev_t *ev, connection_t *connection)
         connection->interest = interest;
     }
     return true;
-}
-
-static bool
-service_connection(ev_t *ev, connection_t *connection, unsigned events,
-                   stats_t *stats)
-{
-    bool read_ready = (events & EV_READ) != 0;
-
-    if (read_ready && !read_connection(connection, stats)) {
-        return false;
-    }
-    if ((read_ready || (events & EV_WRITE) != 0) &&
-        connection->sent < connection->validated &&
-        !write_connection(connection, stats)) {
-        return false;
-    }
-    return update_interest(ev, connection);
 }
 
 static int
@@ -460,6 +509,7 @@ main(void)
     const char *host = getenv("NETBENCH_HOST");
     const char *port = getenv("NETBENCH_PORT");
     const char *stats_value = getenv("NETBENCH_STATS");
+    long recv_size = parse_recv_size(getenv("NETBENCH_RECV_SIZE"));
     bool stats_enabled = stats_value != NULL && strcmp(stats_value, "1") == 0;
     stats_t stats = {0, 0, 0, 0};
     connection_t *connections = NULL;
@@ -468,6 +518,12 @@ main(void)
     int listen_fd = -1;
     int status = 0;
 
+    if (recv_size < 0) {
+        fprintf(stderr, "NETBENCH_RECV_SIZE must be an integer from 1 to %ld\n",
+                MAX_RECV_SIZE);
+        status = 2;
+        goto done;
+    }
     if (parse_port(port) < 0) {
         fprintf(stderr,
                 "NETBENCH_PORT is required and must be an integer from 1 to 65535\n");
@@ -527,7 +583,7 @@ main(void)
                     continue;
                 }
                 if (!service_connection(ev, connection, events[i].events,
-                                        &stats)) {
+                                        (size_t)recv_size, &stats)) {
                     close_connection(ev, &connections, &dead, connection);
                 }
             }

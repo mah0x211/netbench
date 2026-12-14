@@ -83,6 +83,8 @@ typedef struct connection {
     int fd;
     conn_state_t state;
     bool connected;
+    /* Event interest last registered, so unchanged interest costs no call. */
+    unsigned interest;
 
     uint64_t sequence;
     uint32_t preflight_sent;

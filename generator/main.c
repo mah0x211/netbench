@@ -113,7 +113,7 @@ parse_arguments(int argc, char **argv, config_t *config)
         .duration_s = 30.0,
         .interval_s = 1.0,
         .timeout_s = 10.0,
-        .validate = VALIDATE_FULL
+        .validate = VALIDATE_HEADER
     };
 
     opterr = 0;
