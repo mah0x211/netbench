@@ -13,4 +13,4 @@ c-ref_BUILD := $(foreach v,$(c-ref_VARIANTS),$(BUILD_DIR)/targets/c-ref/server-$
 
 $(BUILD_DIR)/targets/c-ref/server-%: targets/c-ref/server.c $(BUILD_DIR)/lib/nbp.o $(BUILD_DIR)/lib/ev_%.o
 	@mkdir -p $(@D)
-	$(NB_COMPILE) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(NB_COMPILE) -pthread $(LDFLAGS) $^ $(LDLIBS) -o $@
