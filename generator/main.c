@@ -22,7 +22,8 @@ usage(FILE *stream)
         "             [--window BYTES] [--warmup SEC] [--duration SEC]\n"
         "             [--interval SEC] [--timeout SEC] "
         "[--validate full|header]\n"
-        "             [--threads N] [--no-busy-poll] [--label TEXT] [--out FILE]\n");
+        "             [--threads N] [--no-busy-poll] [--label TEXT] [--out FILE]\n"
+        "             [--cpu-file PATH]\n");
 }
 
 static int
@@ -83,7 +84,8 @@ parse_arguments(int argc, char **argv, config_t *config)
         OPT_VALIDATE,
         OPT_NO_BUSY_POLL,
         OPT_LABEL,
-        OPT_OUT
+        OPT_OUT,
+        OPT_CPU_FILE
     };
     static const struct option options[] = {
         {"host", required_argument, NULL, OPT_HOST},
@@ -101,6 +103,7 @@ parse_arguments(int argc, char **argv, config_t *config)
         {"no-busy-poll", no_argument, NULL, OPT_NO_BUSY_POLL},
         {"label", required_argument, NULL, OPT_LABEL},
         {"out", required_argument, NULL, OPT_OUT},
+        {"cpu-file", required_argument, NULL, OPT_CPU_FILE},
         {NULL, 0, NULL, 0}
     };
     bool port_set = false;
@@ -213,6 +216,9 @@ parse_arguments(int argc, char **argv, config_t *config)
                 return -1;
             }
             config->out_path = optarg;
+            break;
+        case OPT_CPU_FILE:
+            config->cpu_file_path = optarg;
             break;
         default:
             return -1;

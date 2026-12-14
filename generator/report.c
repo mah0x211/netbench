@@ -6,17 +6,15 @@
 #include <time.h>
 
 static void
-json_string(FILE *out, const char *value)
+json_string_bytes(FILE *out, const char *value, size_t length)
 {
-    const unsigned char *cursor;
+    size_t i;
 
-    if (value == NULL) {
-        (void)fputs("null", out);
-        return;
-    }
     (void)fputc('"', out);
-    for (cursor = (const unsigned char *)value; *cursor != '\0'; cursor++) {
-        switch (*cursor) {
+    for (i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)value[i];
+
+        switch (byte) {
         case '"':
             (void)fputs("\\\"", out);
             break;
@@ -39,15 +37,25 @@ json_string(FILE *out, const char *value)
             (void)fputs("\\t", out);
             break;
         default:
-            if (*cursor < 0x20) {
-                (void)fprintf(out, "\\u%04x", (unsigned)*cursor);
+            if (byte < 0x20) {
+                (void)fprintf(out, "\\u%04x", (unsigned)byte);
             } else {
-                (void)fputc(*cursor, out);
+                (void)fputc(byte, out);
             }
             break;
         }
     }
     (void)fputc('"', out);
+}
+
+static void
+json_string(FILE *out, const char *value)
+{
+    if (value == NULL) {
+        (void)fputs("null", out);
+    } else {
+        json_string_bytes(out, value, strlen(value));
+    }
 }
 
 static void
@@ -139,11 +147,22 @@ report_metadata(run_t *run, int send_buffer, int receive_buffer)
 }
 
 void
-report_phase(run_t *run, const char *phase, uint64_t timestamp_ns)
+report_phase(run_t *run, const char *phase, uint64_t timestamp_ns,
+             const phase_sample_t *sample)
 {
-    (void)fputs("{\"type\":\"phase\",\"phase\":", run->out);
-    json_string(run->out, phase);
-    (void)fprintf(run->out, ",\"t_ns\":%" PRIu64 "}\n", timestamp_ns);
+    FILE *out = run->out;
+
+    (void)fputs("{\"type\":\"phase\",\"phase\":", out);
+    json_string(out, phase);
+    (void)fprintf(out, ",\"t_ns\":%" PRIu64 ",\"lag_s\":%.9g",
+                  timestamp_ns, (double)sample->lag_ns / 1000000000.0);
+    if (run->config.cpu_file_path != NULL) {
+        (void)fputs(",\"cpu_file\":", out);
+        json_string_bytes(out, sample->cpu_file, sample->cpu_file_length);
+        (void)fprintf(out, ",\"read_s\":%.9g",
+                      (double)sample->read_ns / 1000000000.0);
+    }
+    (void)fputs("}\n", out);
 }
 
 static void
@@ -239,6 +258,31 @@ report_thread_wait(const run_t *run)
 }
 
 static void
+report_connection_messages(const run_t *run)
+{
+    uint64_t min = UINT64_MAX;
+    uint64_t max = 0;
+    uint32_t i;
+
+    for (i = 0; i < run->thread_count; i++) {
+        const worker_t *worker = run->workers[i];
+        uint32_t j;
+
+        for (j = 0; j < worker->connection_count; j++) {
+            uint64_t messages = worker->connections[j].measured_messages;
+
+            if (messages < min) {
+                min = messages;
+            }
+            if (messages > max) {
+                max = messages;
+            }
+        }
+    }
+    (void)fprintf(run->out, "{\"min\":%" PRIu64 ",\"max\":%" PRIu64 "}", min, max);
+}
+
+static void
 report_summary(run_t *run, const counters_t *total, const counters_t *run_totals,
                const struct hdr_histogram *latency, uint64_t eagain_writes)
 {
@@ -295,8 +339,16 @@ report_summary(run_t *run, const counters_t *total, const counters_t *run_totals
 
         (void)fprintf(out, "%s%.9f", i == 0 ? "" : ",", busy_s);
     }
+    (void)fputs("],\"thread_lag_s\":[", out);
+    for (i = 0; i < run->thread_count; i++) {
+        double lag_s = (double)run->workers[i]->max_lag_ns / 1000000000.0;
+
+        (void)fprintf(out, "%s%.9g", i == 0 ? "" : ",", lag_s);
+    }
     (void)fputs("],\"thread_wait_s\":", out);
     report_thread_wait(run);
+    (void)fputs(",\"connection_messages\":", out);
+    report_connection_messages(run);
     (void)fputs("}\n", out);
 }
 

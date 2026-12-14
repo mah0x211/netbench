@@ -259,7 +259,7 @@ connection_pop_response(connection_t *connection, uint64_t completed_ns)
     worker_t *worker = connection->worker;
     pending_request_t completed = *connection_pending_head(connection);
 
-    worker_response_completed(worker, &completed, completed_ns);
+    worker_response_completed(worker, connection, &completed, completed_ns);
     if (completed.preflight &&
         ++connection->preflight_completed == PREFLIGHT_ROUNDS) {
         worker->preflight_count++;

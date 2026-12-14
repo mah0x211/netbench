@@ -1,14 +1,17 @@
 #include "nbgen.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 void
-worker_response_completed(worker_t *worker,
+worker_response_completed(worker_t *worker, connection_t *connection,
                           const pending_request_t *request,
                           uint64_t completed_ns)
 {
@@ -28,6 +31,7 @@ worker_response_completed(worker_t *worker,
     index = (completed_ns - run->measurement_start_ns) /
         run->interval_ns;
     interval = &worker->intervals[index];
+    connection->measured_messages++;
     interval->messages++;
 
     if (interval->latency != NULL) {
@@ -111,6 +115,77 @@ sample_thread_wait(worker_t *worker, bool start)
 #endif
 }
 
+static bool
+sample_phase(worker_t *worker, uint64_t start_ns, phase_sample_t *sample)
+{
+    const char *path = worker->run->config.cpu_file_path;
+
+    if (path != NULL) {
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        struct stat file_stat;
+        size_t length = 0;
+        int read_error = 0;
+        int close_error;
+        uint64_t end_ns;
+
+        if (fd < 0) {
+            worker_fail(worker, ERROR_IO, "opening --cpu-file %s: %s", path,
+                        strerror(errno));
+            return false;
+        }
+        if (fstat(fd, &file_stat) != 0) {
+            int stat_error = errno;
+
+            (void)close(fd);
+            worker_fail(worker, ERROR_IO, "stat of --cpu-file %s: %s", path,
+                        strerror(stat_error));
+            return false;
+        }
+        if (!S_ISREG(file_stat.st_mode)) {
+            (void)close(fd);
+            worker_fail(worker, ERROR_IO, "--cpu-file %s must be a regular file",
+                        path);
+            return false;
+        }
+        while (length < sizeof(sample->cpu_file)) {
+            ssize_t bytes = read(fd, sample->cpu_file + length,
+                                 sizeof(sample->cpu_file) - length);
+
+            if (bytes < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                read_error = errno;
+                break;
+            }
+            if (bytes == 0) {
+                break;
+            }
+            length += (size_t)bytes;
+        }
+        close_error = close(fd) == 0 ? 0 : errno;
+        end_ns = monotonic_ns();
+        if (read_error != 0 || close_error != 0) {
+            worker_fail(worker, ERROR_IO, "%s --cpu-file %s: %s",
+                        read_error != 0 ? "reading" : "closing", path,
+                        strerror(read_error != 0 ? read_error : close_error));
+            return false;
+        }
+        if (length > NBGEN_CPU_FILE_MAX) {
+            worker_fail(worker, ERROR_IO, "--cpu-file %s exceeds %d bytes",
+                        path, NBGEN_CPU_FILE_MAX);
+            return false;
+        }
+        if (end_ns < start_ns) {
+            worker_fail(worker, ERROR_IO, "sampling --cpu-file read time");
+            return false;
+        }
+        sample->cpu_file_length = length;
+        sample->read_ns = end_ns - start_ns;
+    }
+    return true;
+}
+
 static void
 cross_measurement_boundary(worker_t *worker, run_phase_t phase)
 {
@@ -119,14 +194,31 @@ cross_measurement_boundary(worker_t *worker, run_phase_t phase)
     uint64_t deadline_ns = start ? run->measurement_start_ns :
         run->measurement_end_ns;
     uint64_t *thread_cpu = start ? &worker->cpu_start_ns : &worker->cpu_end_ns;
+    uint64_t crossed_ns = monotonic_ns();
+    uint64_t lag_ns;
+    phase_sample_t sample;
 
-    /* Worker 0 publishes the boundary from its loop, so a coordinator
-     * competing with spinning workers for CPU time cannot delay the record. */
-    if (worker->index == 0 &&
-        getrusage(RUSAGE_SELF, start ? &run->cpu_start : &run->cpu_end) != 0) {
-        worker_fail(worker, ERROR_IO, "getrusage at measurement %s: %s",
-                    start ? "start" : "end", strerror(errno));
+    if (crossed_ns < deadline_ns) {
+        worker_fail(worker, ERROR_IO, "sampling measurement edge time");
         return;
+    }
+    lag_ns = crossed_ns - deadline_ns;
+    if (lag_ns > worker->max_lag_ns) {
+        worker->max_lag_ns = lag_ns;
+    }
+
+    /* Worker 0 samples the server before collecting local stats or formatting
+     * the record, so output and coordinator scheduling cannot delay the read. */
+    if (worker->index == 0) {
+        sample.lag_ns = lag_ns;
+        if (!sample_phase(worker, crossed_ns, &sample)) {
+            return;
+        }
+        if (getrusage(RUSAGE_SELF, start ? &run->cpu_start : &run->cpu_end) != 0) {
+            worker_fail(worker, ERROR_IO, "getrusage at measurement %s: %s",
+                        start ? "start" : "end", strerror(errno));
+            return;
+        }
     }
     *thread_cpu = thread_cpu_ns(worker);
     if (run_failed(run)) {
@@ -135,7 +227,8 @@ cross_measurement_boundary(worker_t *worker, run_phase_t phase)
     sample_thread_wait(worker, start);
     worker->phase = phase;
     if (worker->index == 0) {
-        report_phase(run, start ? "measure_start" : "measure_end", deadline_ns);
+        report_phase(run, start ? "measure_start" : "measure_end", deadline_ns,
+                     &sample);
         if (fflush(run->out) != 0) {
             worker_fail(worker, ERROR_IO, "flushing output: %s", strerror(errno));
         }

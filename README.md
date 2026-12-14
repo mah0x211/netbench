@@ -61,7 +61,10 @@ Targets behave like request/response application servers: they read at most
 response with one write call. [doc/targets.md](doc/targets.md) gives the exact
 rules.
 
-Only responses completed inside the measurement window are counted. Every
+Only responses completed inside the measurement window are counted, so rr
+latencies describe the responses that arrived in the window: a slow response
+still outstanding at its end is not in them. Latency is the round trip seen by
+the client, from the request's write to the read that completes its response. Every
 response header is checked against its request. Payloads are checked byte for
 byte during a short preflight on each connection, and throughout the run with
 `--validate full`.
@@ -100,8 +103,12 @@ repetitions.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, or a server that reports statistics disagrees with the
-generator's totals. A measurement is also invalid when a generator thread
-waited for a CPU for more than 2 % of the window, since it fell behind without
+generator's totals. The generator reads the server's CPU counters itself at
+the window's edges, so that the CPU time and the messages cover the same
+interval. A measurement is invalid if a counter read finishes more than
+0.1 % of the window after its scheduled edge, or if any generator thread
+crosses either edge that late. So is one in which a generator thread waited
+for a CPU for more than 2 % of the window, since it fell behind without
 looking busy. When a generator thread works for 90 % of the window or more
 (with `--no-busy-poll`: uses 90 % of its CPU), the generator measures itself
 rather than the server: such runs are

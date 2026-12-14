@@ -35,6 +35,9 @@ STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
 # A generator thread may wait for a CPU at most this share of the window.
 GEN_WAIT_LIMIT = 0.02
+# Counter reads and worker crossings may finish at most this share
+# of the window after each edge.
+BOUNDARY_LAG_LIMIT = 0.001
 CGROUP_ROOT = '/sys/fs/cgroup'
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
 READY_MESSAGES = 2
@@ -138,35 +141,35 @@ def pinned(cmd, cpus):
     return ['taskset', '-c', cpus] + cmd
 
 
-def proc_cpu_seconds(pid):
-    """User and system CPU seconds of pid from /proc, or None.
+def parse_proc_stat(text):
+    """User and system CPU seconds from the text of /proc/<pid>/stat.
 
     These are counted in clock ticks (usually 10 ms), so over a window of a
     few seconds they are coarse."""
-    stat = read_first('/proc/%d/stat' % pid)
-    if stat is None:
+    try:
+        fields = text.rsplit(')', 1)[1].split()
+        tick = os.sysconf('SC_CLK_TCK')
+        user = int(fields[11]) / tick
+        system = int(fields[12]) / tick
+    except (IndexError, ValueError):
         return None
-    fields = stat.rsplit(')', 1)[1].split()
-    tick = os.sysconf('SC_CLK_TCK')
-    user = int(fields[11]) / tick
-    system = int(fields[12]) / tick
     return {'user_s': user, 'sys_s': system, 'total_s': user + system}
 
 
-def cgroup_cpu_seconds(path):
-    """CPU seconds of every task in the cgroup v2 at path, or None.
+def parse_cgroup_stat(text):
+    """User, system and total CPU seconds from a cgroup v2 cpu.stat.
 
     usage_usec is the scheduler's runtime, kept in nanoseconds and exported in
     microseconds. The kernel splits it into user and system time in the
     proportion of its tick samples, so the split is approximate while the
     total is exact."""
     try:
-        with open(os.path.join(path, 'cpu.stat')) as f:
-            values = dict(line.split() for line in f if line.strip())
+        values = dict(line.split() for line in text.splitlines()
+                      if line.strip())
         return {'user_s': int(values['user_usec']) / 1e6,
                 'sys_s': int(values['system_usec']) / 1e6,
                 'total_s': int(values['usage_usec']) / 1e6}
-    except (OSError, KeyError, ValueError):
+    except (KeyError, ValueError):
         return None
 
 
@@ -312,15 +315,20 @@ def run_cell(cell, args, outdir, index):
     # The server is moved into its own cgroup before it is ready, long before
     # the measurement window opens; threads it creates later stay inside.
     cgroup = enter_cgroup(args.cgroup_parent, index, server.pid)
+    # nbgen reads the server's CPU counters itself at the window's edges, so
+    # that the CPU time and the messages cover the same interval.
     if cgroup is not None:
         record['cpu_source'] = 'cgroup'
-        sample_cpu = lambda: cgroup_cpu_seconds(cgroup)  # noqa: E731
+        cpu_file = os.path.join(cgroup, 'cpu.stat')
+        parse_cpu = parse_cgroup_stat
     elif sys.platform.startswith('linux'):
         record['cpu_source'] = 'proc'
-        sample_cpu = lambda: proc_cpu_seconds(server.pid)  # noqa: E731
+        cpu_file = '/proc/%d/stat' % server.pid
+        parse_cpu = parse_proc_stat
     else:
         record['cpu_source'] = None
-        sample_cpu = lambda: None  # noqa: E731
+        cpu_file = None
+        parse_cpu = None
     gen_path = os.path.join(outdir, 'cell-%04d.ndjson' % index)
     try:
         if not conformance.wait_ready(host, port, READY_TIMEOUT):
@@ -334,7 +342,10 @@ def run_cell(cell, args, outdir, index):
                '--label', '%s:%s' % (target, variant)]
         if args.no_busy_poll:
             cmd.append('--no-busy-poll')
+        if cpu_file is not None:
+            cmd += ['--cpu-file', cpu_file]
         samples = {}
+        phase_timings = []
         metadata = None
         summary = None
         error = None
@@ -346,7 +357,10 @@ def run_cell(cell, args, outdir, index):
                 obj = json.loads(line)
                 kind = obj.get('type')
                 if kind == 'phase':
-                    samples[obj['phase']] = sample_cpu()
+                    phase_timings.append((obj.get('lag_s'),
+                                          obj.get('read_s')))
+                    if 'cpu_file' in obj:
+                        samples[obj['phase']] = parse_cpu(obj['cpu_file'])
                 elif kind == 'metadata':
                     metadata = obj
                 elif kind == 'summary':
@@ -367,6 +381,20 @@ def run_cell(cell, args, outdir, index):
             samples.get('measure_start'), samples.get('measure_end'))
         record['server_peak_rss_kib'] = proc_peak_rss_kib(server.pid)
         record['worker_cpus'] = (metadata or {}).get('worker_cpus')
+        record['connection_messages'] = summary.get('connection_messages')
+
+        # Keep each edge's lag and read time together when checking its deadline.
+        record['boundary_lag_s'] = max(
+            (lag for lag, _ in phase_timings if lag is not None), default=None)
+        record['boundary_read_s'] = max(
+            (read for _, read in phase_timings if read is not None), default=None)
+        generator_lag = max(summary.get('thread_lag_s') or [], default=None)
+        record['generator_lag_s'] = generator_lag
+        lag_limit = BOUNDARY_LAG_LIMIT * summary['duration_s']
+        if any((lag or 0) + (read or 0) > lag_limit
+               for lag, read in phase_timings) or (
+                generator_lag is not None and generator_lag > lag_limit):
+            record['invalid_reasons'].append('boundary_late')
 
         utilization = generator_utilization(
             summary, (metadata or {}).get('busy_poll') is True)

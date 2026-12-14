@@ -16,6 +16,7 @@
 #define NBGEN_MAX_HISTOGRAMS 1024
 #define NBGEN_MAX_THREADS 256
 #define NBGEN_RECV_CAPACITY (256U * 1024U)
+#define NBGEN_CPU_FILE_MAX 4096
 
 typedef enum {
     MODE_RR,
@@ -68,7 +69,16 @@ typedef struct {
     bool busy_poll;
     const char *label;
     const char *out_path;
+    const char *cpu_file_path;
 } config_t;
+
+typedef struct {
+    uint64_t lag_ns;
+    uint64_t read_ns;
+    size_t cpu_file_length;
+    /* The extra byte detects input that would otherwise be truncated. */
+    char cpu_file[NBGEN_CPU_FILE_MAX + 1];
+} phase_sample_t;
 
 typedef struct {
     uint64_t messages;
@@ -96,6 +106,7 @@ typedef struct connection {
     unsigned interest;
 
     uint64_t sequence;
+    uint64_t measured_messages;
     uint32_t preflight_sent;
     uint32_t preflight_completed;
 
@@ -184,6 +195,7 @@ typedef struct worker {
     uint64_t wait_end_ns;
     bool wait_available;
     uint64_t busy_ns;
+    uint64_t max_lag_ns;
 
     /* Responses are read in bulk and split in user space. */
     uint8_t receive_buffer[NBGEN_RECV_CAPACITY];
@@ -203,7 +215,7 @@ const char *validate_name(validate_mode_t validate);
 
 void run_fail(run_t *run, error_kind_t kind, const char *format, ...);
 void worker_fail(worker_t *worker, error_kind_t kind, const char *format, ...);
-void worker_response_completed(worker_t *worker,
+void worker_response_completed(worker_t *worker, connection_t *connection,
                                const pending_request_t *request,
                                uint64_t completed_ns);
 void *worker_run(void *argument);
@@ -222,7 +234,8 @@ void connection_stop_issuing(connection_t *connection);
 bool connections_drained(const worker_t *worker);
 
 void report_metadata(run_t *run, int send_buffer, int receive_buffer);
-void report_phase(run_t *run, const char *phase, uint64_t timestamp_ns);
+void report_phase(run_t *run, const char *phase, uint64_t timestamp_ns,
+                  const phase_sample_t *sample);
 void report_results(run_t *run);
 void report_error(run_t *run, const char *phase, const char *message);
 
