@@ -22,7 +22,7 @@ usage(FILE *stream)
         "             [--window BYTES] [--warmup SEC] [--duration SEC]\n"
         "             [--interval SEC] [--timeout SEC] "
         "[--validate full|header]\n"
-        "             [--threads N] [--label TEXT] [--out FILE]\n");
+        "             [--threads N] [--no-busy-poll] [--label TEXT] [--out FILE]\n");
 }
 
 static int
@@ -81,6 +81,7 @@ parse_arguments(int argc, char **argv, config_t *config)
         OPT_INTERVAL,
         OPT_TIMEOUT,
         OPT_VALIDATE,
+        OPT_NO_BUSY_POLL,
         OPT_LABEL,
         OPT_OUT
     };
@@ -97,6 +98,7 @@ parse_arguments(int argc, char **argv, config_t *config)
         {"interval", required_argument, NULL, OPT_INTERVAL},
         {"timeout", required_argument, NULL, OPT_TIMEOUT},
         {"validate", required_argument, NULL, OPT_VALIDATE},
+        {"no-busy-poll", no_argument, NULL, OPT_NO_BUSY_POLL},
         {"label", required_argument, NULL, OPT_LABEL},
         {"out", required_argument, NULL, OPT_OUT},
         {NULL, 0, NULL, 0}
@@ -116,7 +118,8 @@ parse_arguments(int argc, char **argv, config_t *config)
         .duration_s = 30.0,
         .interval_s = 1.0,
         .timeout_s = 10.0,
-        .validate = VALIDATE_HEADER
+        .validate = VALIDATE_HEADER,
+        .busy_poll = true
     };
 
     opterr = 0;
@@ -198,6 +201,9 @@ parse_arguments(int argc, char **argv, config_t *config)
             } else {
                 return -1;
             }
+            break;
+        case OPT_NO_BUSY_POLL:
+            config->busy_poll = false;
             break;
         case OPT_LABEL:
             config->label = optarg;
@@ -352,26 +358,6 @@ flush_output(run_t *run)
     return !run_failed(run);
 }
 
-static int
-init_phase_condition(pthread_cond_t *condition)
-{
-#ifdef __APPLE__
-    return pthread_cond_init(condition, NULL);
-#else
-    pthread_condattr_t attributes;
-    int error = pthread_condattr_init(&attributes);
-
-    if (error == 0) {
-        error = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-        if (error == 0) {
-            error = pthread_cond_init(condition, &attributes);
-        }
-        (void)pthread_condattr_destroy(&attributes);
-    }
-    return error;
-#endif
-}
-
 static bool
 wait_for_workers(run_t *run)
 {
@@ -392,47 +378,6 @@ release_workers(run_t *run, run_phase_t phase)
     run->barrier_phase = phase;
     (void)pthread_cond_broadcast(&run->phase_changed);
     (void)pthread_mutex_unlock(&run->mutex);
-}
-
-static bool
-wait_for_deadline(run_t *run, uint64_t deadline_ns)
-{
-    int error = 0;
-
-    (void)pthread_mutex_lock(&run->mutex);
-    while (!run_failed(run)) {
-        uint64_t now_ns = monotonic_ns();
-        uint64_t wait_ns;
-        struct timespec wait_time;
-
-        if (now_ns >= deadline_ns) {
-            break;
-        }
-#ifdef __APPLE__
-        /* Darwin's relative wait also avoids wall-clock adjustments. */
-        wait_ns = deadline_ns - now_ns;
-#else
-        wait_ns = deadline_ns;
-#endif
-        wait_time.tv_sec = (time_t)(wait_ns / UINT64_C(1000000000));
-        wait_time.tv_nsec = (long)(wait_ns % UINT64_C(1000000000));
-#ifdef __APPLE__
-        error = pthread_cond_timedwait_relative_np(&run->phase_changed,
-                                                  &run->mutex, &wait_time);
-#else
-        error = pthread_cond_timedwait(&run->phase_changed, &run->mutex,
-                                       &wait_time);
-#endif
-        if (error != 0 && error != ETIMEDOUT) {
-            break;
-        }
-    }
-    (void)pthread_mutex_unlock(&run->mutex);
-    if (error != 0 && error != ETIMEDOUT) {
-        run_fail(run, ERROR_IO, "waiting for measurement deadline: %s",
-                 strerror(error));
-    }
-    return !run_failed(run);
 }
 
 static bool
@@ -475,29 +420,8 @@ coordinate_run(run_t *run)
                                      run->duration_ns);
     run->drain_deadline_ns = add_ns(run->measurement_end_ns,
                                    UINT64_C(5000000000));
+    /* Worker 0 now owns phase output until the coordinator joins all workers. */
     release_workers(run, PHASE_WARMUP);
-    if (!wait_for_deadline(run, run->measurement_start_ns)) {
-        return;
-    }
-    if (getrusage(RUSAGE_SELF, &run->cpu_start) != 0) {
-        run_fail(run, ERROR_IO, "getrusage at measurement start: %s",
-                 strerror(errno));
-        return;
-    }
-    run->phase = PHASE_MEASURE;
-    report_phase(run, "measure_start", run->measurement_start_ns);
-    if (!flush_output(run) ||
-        !wait_for_deadline(run, run->measurement_end_ns)) {
-        return;
-    }
-    if (getrusage(RUSAGE_SELF, &run->cpu_end) != 0) {
-        run_fail(run, ERROR_IO, "getrusage at measurement end: %s",
-                 strerror(errno));
-        return;
-    }
-    run->phase = PHASE_DRAIN;
-    report_phase(run, "measure_end", run->measurement_end_ns);
-    (void)flush_output(run);
 }
 
 static uint32_t
@@ -612,7 +536,7 @@ main(int argc, char **argv)
         }
     }
 
-    error = init_phase_condition(&run.phase_changed);
+    error = pthread_cond_init(&run.phase_changed, NULL);
     if (error == 0) {
         execute(&run);
         (void)pthread_cond_destroy(&run.phase_changed);

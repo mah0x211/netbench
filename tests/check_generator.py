@@ -4,11 +4,11 @@
   check_generator.py NBGEN TARGET VARIANT
 
 Runs short rr measurements with one and four workers and a stream measurement
-against TARGET:VARIANT (a control target that reports statistics). Checks the
-NDJSON output and requires server counters to equal each run's totals. Then
-checks that nbgen reports errors against servers that corrupt or reorder replies,
-and that it rejects bad arguments. A server that stops replying must make nbgen
-fail after its progress timeout instead of waiting forever.
+against TARGET:VARIANT (a control target that reports statistics) in busy-poll
+and blocking modes. Checks the NDJSON and per-worker times and requires server
+counters to equal each run's totals. Then checks that nbgen reports errors
+against servers that corrupt or reorder replies and rejects bad arguments. A
+server that stops replying must make nbgen fail after its progress timeout.
 """
 import json
 import math
@@ -49,12 +49,14 @@ def nonnegative_number(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def check_records(records, mode, threads, interval_ends):
+def check_records(records, mode, threads, busy_poll, interval_ends):
     kinds = [r.get('type') for r in records]
     if not kinds or kinds[0] != 'metadata' or kinds[-1] != 'summary':
         raise Failure('expected metadata first and summary last: %s' % kinds)
     if records[0].get('threads') != threads:
         raise Failure('expected %d effective threads' % threads)
+    if records[0].get('busy_poll') is not busy_poll:
+        raise Failure('expected metadata busy_poll=%s' % busy_poll)
     cpus = records[0].get('worker_cpus')
     if 'worker_cpus' not in records[0] or (cpus is not None and (
             not isinstance(cpus, list) or len(cpus) != threads or not all(
@@ -79,6 +81,17 @@ def check_records(records, mode, threads, interval_ends):
     if not isinstance(cpu, list) or len(cpu) != threads or not all(
             nonnegative_number(s) for s in cpu) or not any(cpu):
         raise Failure('invalid per-thread CPU time: %s' % cpu)
+    busy = summary.get('thread_busy_s')
+    duration_s = duration_ns / 1e9
+    if not isinstance(busy, list) or len(busy) != threads or not all(
+            type(s) in (int, float) and 0 <= s <= duration_s
+            for s in busy) or not any(busy):
+        raise Failure('invalid per-thread busy time: %s' % busy)
+    wait = summary.get('thread_wait_s')
+    if 'thread_wait_s' not in summary or (wait is not None and (
+            not isinstance(wait, list) or len(wait) != threads or not all(
+                nonnegative_number(s) for s in wait))):
+        raise Failure('invalid per-thread wait time: %s' % wait)
     totals = summary.get('totals') or {}
     for key in ('messages', 'bytes_out', 'bytes_in'):
         if totals.get(key, -1) < summary.get(key, 0):
@@ -103,7 +116,7 @@ def check_records(records, mode, threads, interval_ends):
     return totals
 
 
-def check_target_run(nbgen, target, variant, mode, threads, extra,
+def check_target_run(nbgen, target, variant, mode, threads, busy_poll, extra,
                      interval_ends=(0.25, 0.5)):
     port = free_port('127.0.0.1')
     env = dict(os.environ, NETBENCH_HOST='127.0.0.1',
@@ -115,12 +128,14 @@ def check_target_run(nbgen, target, variant, mode, threads, extra,
     try:
         if not conformance.wait_ready('127.0.0.1', port, 10):
             raise Failure('%s:%s not ready' % (target, variant))
-        status, records, stderr = run_nbgen(nbgen, port,
-                                           ['--mode', mode] + extra)
+        args = ['--mode', mode] + extra
+        if not busy_poll:
+            args.append('--no-busy-poll')
+        status, records, stderr = run_nbgen(nbgen, port, args)
         if status != 0:
             raise Failure('%s exited %d: %s %s'
                           % (mode, status, records[-1:], stderr))
-        totals = check_records(records, mode, threads, interval_ends)
+        totals = check_records(records, mode, threads, busy_poll, interval_ends)
         server.send_signal(signal.SIGTERM)
         _, stderr = server.communicate(timeout=5)
         stats = parse_stats(stderr)
@@ -133,8 +148,8 @@ def check_target_run(nbgen, target, variant, mode, threads, extra,
         if diff:
             raise Failure('server counters differ from nbgen totals '
                           '(server, nbgen): %s' % diff)
-        print('ok   nbgen %s with %d worker(s), server counters equal totals'
-              % (mode, threads))
+        print('ok   nbgen %s with %d worker(s), busy_poll=%s, '
+              'server counters equal totals' % (mode, threads, busy_poll))
     finally:
         if server.poll() is None:
             server.kill()
@@ -142,14 +157,15 @@ def check_target_run(nbgen, target, variant, mode, threads, extra,
 
 
 def check_against_target(nbgen, target, variant):
-    for threads in (1, 4):
-        check_target_run(nbgen, target, variant, 'rr', threads,
-                         ['--size', '1000', '--conns', '16',
-                          '--threads', str(threads)])
-    check_target_run(nbgen, target, variant, 'stream', 1,
-                     ['--size', '16384', '--threads', '4'])
+    for busy_poll in (True, False):
+        for threads in (1, 4):
+            check_target_run(nbgen, target, variant, 'rr', threads, busy_poll,
+                             ['--size', '1000', '--conns', '16',
+                              '--threads', str(threads)])
+        check_target_run(nbgen, target, variant, 'stream', 1, busy_poll,
+                         ['--size', '16384', '--threads', '4'])
 
-    check_target_run(nbgen, target, variant, 'rr', 1,
+    check_target_run(nbgen, target, variant, 'rr', 1, True,
                      ['--size', '64', '--duration', '0.9', '--interval', '0.3'],
                      interval_ends=(0.3, 0.6, 0.9))
 

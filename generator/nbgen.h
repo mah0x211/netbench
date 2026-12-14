@@ -65,6 +65,7 @@ typedef struct {
     double interval_s;
     double timeout_s;
     validate_mode_t validate;
+    bool busy_poll;
     const char *label;
     const char *out_path;
 } config_t;
@@ -132,12 +133,11 @@ typedef struct run {
     uint8_t *payload_templates;
     size_t message_size;
 
-    /* The lock is needed only for the CONNECT and PREFLIGHT barriers and
-     * the coordinator's timed waits. The schedule is fixed on release
-     * from the PREFLIGHT barrier. */
+    /* The lock protects the CONNECT and PREFLIGHT barriers. The schedule
+     * is fixed on release from the PREFLIGHT barrier. */
     pthread_mutex_t mutex;
     pthread_cond_t phase_changed;
-    run_phase_t phase;
+    run_phase_t phase; /* Coordinator's phase for error reporting. */
     run_phase_t barrier_phase;
     uint32_t workers_ready;
     uint64_t warmup_start_ns;
@@ -180,6 +180,10 @@ typedef struct worker {
     uint64_t eagain_writes;
     uint64_t cpu_start_ns;
     uint64_t cpu_end_ns;
+    uint64_t wait_start_ns;
+    uint64_t wait_end_ns;
+    bool wait_available;
+    uint64_t busy_ns;
 
     /* Responses are read in bulk and split in user space. */
     uint8_t receive_buffer[NBGEN_RECV_CAPACITY];

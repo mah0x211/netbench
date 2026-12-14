@@ -68,18 +68,31 @@ byte during a short preflight on each connection, and throughout the run with
 
 The main measure of a server is its CPU time per message: the CPU time the
 server used in the measurement window divided by the messages completed in
-it, split into user and system time. It is the cost of the server's own I/O
-handling, independent of how fast the generator is, and it stays comparable
-when an implementation changes how it waits for or submits I/O. On Linux the
-runner moves each server into its own cgroup v2 and reads `cpu.stat`, which
-counts every thread of the server with microsecond resolution; when no cgroup
-can be created (see `--cgroup`), it falls back to `/proc`, which counts in
-clock ticks. macOS reports no server CPU time.
+it, split into user and system time. It stays comparable when an
+implementation changes how it waits for or submits I/O.
+
+Over loopback the kernel does part of one side's work on the other side's CPU:
+when the server sends a response, the generator's TCP receive runs on the
+server's CPU, and so does waking a generator thread that sleeps waiting for it.
+In the VMs we measured, a wakeup cost several microseconds, more than the
+server spent on a message, and how often one happens depends on how idle the
+generator is, so wakeups would inflate the cost of slower servers more. The
+generator therefore busy-polls during the warmup and the measurement and never
+has to be woken; `--no-busy-poll` lets it block instead. The TCP receive work
+stays where the kernel puts it: the server pays for receiving its responses and
+the generator for receiving its requests, which is the same kernel work for
+every target at a given message size and connection count. The cost per message
+is thus the server's cost over loopback, not the cost it would have with
+clients on other machines. On Linux the runner moves each server into its own
+cgroup v2 and reads `cpu.stat`, which counts every thread of the server with
+microsecond resolution; when no cgroup can be created (see `--cgroup`), it
+falls back to `/proc`, which counts in clock ticks. macOS reports no server CPU
+time.
 
 Each measurement starts a fresh server, and the order of measurements is
 shuffled in every repetition so that drift over time does not favour one
 target. The report shows, for throughput, server CPU time per message,
-latencies and the generator's CPU utilisation, the mean of the valid
+latencies and the generator's utilisation, the mean of the valid
 repetitions with the half-width of its 95 % confidence interval, and marks
 rows whose throughput or cost interval is wider than ±2.5 %
 (`report --ci-target`) so that they can be measured again with more
@@ -87,8 +100,11 @@ repetitions.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, or a server that reports statistics disagrees with the
-generator's totals. When a generator thread saturates (90 % CPU or
-more), the generator measures itself rather than the server: such runs are
+generator's totals. A measurement is also invalid when a generator thread
+waited for a CPU for more than 2 % of the window, since it fell behind without
+looking busy. When a generator thread works for 90 % of the window or more
+(with `--no-busy-poll`: uses 90 % of its CPU), the generator measures itself
+rather than the server: such runs are
 invalid for subject targets, and are kept but marked "gen-bound" for control
 targets, where they show the generator's ceiling.
 
@@ -103,9 +119,9 @@ instead of comparing against stored numbers.
 
 For results worth publishing, use a dedicated Linux machine or VM: pin the
 server and the generator to different physical cores (not SMT siblings), give
-the generator enough cores that none of its threads saturates, fix
-the CPU frequency, keep other workloads off the machine, and record the
-conditions. On macOS threads cannot be pinned to cores, so results there are
+the generator one core per thread (busy polling keeps each of them fully
+used), fix the CPU frequency, keep other workloads off the machine, and record
+the conditions. On macOS threads cannot be pinned to cores, so results there are
 indicative only. All measurements run over loopback: they compare runtimes and
 the kernel's TCP stack, not network capacity.
 

@@ -1,6 +1,7 @@
 #include "nbgen.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,67 @@ thread_cpu_ns(worker_t *worker)
 }
 
 static void
+sample_thread_wait(worker_t *worker, bool start)
+{
+#ifdef __linux__
+    uint64_t *wait_ns = start ? &worker->wait_start_ns : &worker->wait_end_ns;
+    FILE *stat = fopen("/proc/thread-self/schedstat", "r");
+    uint64_t runtime_ns;
+    uint64_t timeslices;
+    bool available = false;
+
+    if (stat != NULL) {
+        /* The fields are time on CPU, runnable wait time and timeslices. */
+        available = fscanf(stat, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                           &runtime_ns, wait_ns, &timeslices) == 3;
+        (void)fclose(stat);
+    }
+    if (start) {
+        worker->wait_available = available;
+    } else {
+        /* An all-zero sample indicates disabled scheduler statistics. */
+        worker->wait_available = worker->wait_available && available &&
+            (runtime_ns != 0 || worker->wait_end_ns != 0 || timeslices != 0) &&
+            worker->wait_end_ns >= worker->wait_start_ns;
+    }
+#else
+    (void)worker;
+    (void)start;
+#endif
+}
+
+static void
+cross_measurement_boundary(worker_t *worker, run_phase_t phase)
+{
+    run_t *run = worker->run;
+    bool start = phase == PHASE_MEASURE;
+    uint64_t deadline_ns = start ? run->measurement_start_ns :
+        run->measurement_end_ns;
+    uint64_t *thread_cpu = start ? &worker->cpu_start_ns : &worker->cpu_end_ns;
+
+    /* Worker 0 publishes the boundary from its loop, so a coordinator
+     * competing with spinning workers for CPU time cannot delay the record. */
+    if (worker->index == 0 &&
+        getrusage(RUSAGE_SELF, start ? &run->cpu_start : &run->cpu_end) != 0) {
+        worker_fail(worker, ERROR_IO, "getrusage at measurement %s: %s",
+                    start ? "start" : "end", strerror(errno));
+        return;
+    }
+    *thread_cpu = thread_cpu_ns(worker);
+    if (run_failed(run)) {
+        return;
+    }
+    sample_thread_wait(worker, start);
+    worker->phase = phase;
+    if (worker->index == 0) {
+        report_phase(run, start ? "measure_start" : "measure_end", deadline_ns);
+        if (fflush(run->out) != 0) {
+            worker_fail(worker, ERROR_IO, "flushing output: %s", strerror(errno));
+        }
+    }
+}
+
+static void
 advance_phase(worker_t *worker, uint64_t now_ns)
 {
     const run_t *run = worker->run;
@@ -98,14 +160,13 @@ advance_phase(worker_t *worker, uint64_t now_ns)
         barrier_released = true;
     }
     if (worker->phase == PHASE_WARMUP && now_ns >= run->measurement_start_ns) {
-        worker->cpu_start_ns = thread_cpu_ns(worker);
-        worker->phase = PHASE_MEASURE;
+        cross_measurement_boundary(worker, PHASE_MEASURE);
     }
-    if (worker->phase == PHASE_MEASURE && now_ns >= run->measurement_end_ns) {
+    if (worker->phase == PHASE_MEASURE && now_ns >= run->measurement_end_ns &&
+        !run_failed(run)) {
         uint32_t i;
 
-        worker->cpu_end_ns = thread_cpu_ns(worker);
-        worker->phase = PHASE_DRAIN;
+        cross_measurement_boundary(worker, PHASE_DRAIN);
         for (i = 0; i < worker->connection_count && !run_failed(run); i++) {
             connection_stop_issuing(&worker->connections[i]);
         }
@@ -218,14 +279,19 @@ worker_run(void *argument)
     worker_t *worker = argument;
     const run_t *run = worker->run;
     int event_capacity = (int)(worker->connection_count * 2U + 1U);
+    uint64_t now_ns;
 
     if (run_failed(run) || worker_pin(worker) != 0 ||
         worker_setup(worker, event_capacity) != 0) {
         return NULL;
     }
 
+    now_ns = monotonic_ns();
     while (!run_failed(run)) {
-        uint64_t now_ns = monotonic_ns();
+        run_phase_t phase = worker->phase;
+        bool measure_work;
+        bool busy_poll;
+        uint64_t work_start_ns;
         int ready;
         int i;
 
@@ -233,7 +299,10 @@ worker_run(void *argument)
         if (run_failed(run) || worker->phase == PHASE_DONE) {
             break;
         }
-        now_ns = monotonic_ns();
+        if (worker->phase != phase) {
+            /* A phase transition can wait at a barrier or flush a record. */
+            now_ns = monotonic_ns();
+        }
         /* The drain phase has its own deadline. */
         if (worker->phase != PHASE_DRAIN &&
             now_ns >= add_ns(worker->last_progress_ns, run->timeout_ns)) {
@@ -241,10 +310,17 @@ worker_run(void *argument)
                         run->config.timeout_s, phase_name(worker->phase));
             break;
         }
+        measure_work = worker->phase == PHASE_WARMUP ||
+            worker->phase == PHASE_MEASURE;
+        /* On loopback the server's send() pays to wake a blocked worker.
+         * Polling keeps that wakeup cost off the server's CPU. */
+        busy_poll = run->config.busy_poll && measure_work;
+        work_start_ns = now_ns;
         ready = ev_wait(worker->ev, worker->events, event_capacity,
-                        wait_timeout_ms(worker, now_ns));
+                        busy_poll ? 0 : wait_timeout_ms(worker, now_ns));
         if (ready < 0) {
             if (errno == EINTR) {
+                now_ns = monotonic_ns();
                 continue;
             }
             worker_fail(worker, ERROR_IO, "waiting for events: %s",
@@ -252,16 +328,34 @@ worker_run(void *argument)
             break;
         }
 
-        /* Apply phase deadlines before dispatching readiness from this batch. */
-        if (!run_failed(run)) {
-            advance_phase(worker, monotonic_ns());
+        now_ns = monotonic_ns();
+        if (ready == 0 || run_failed(run)) {
+            continue;
         }
+        if (!busy_poll) {
+            work_start_ns = now_ns;
+        }
+        /* Apply phase deadlines before dispatching readiness from this batch. */
+        advance_phase(worker, now_ns);
         for (i = 0; i < ready && !run_failed(run) &&
                     worker->phase != PHASE_DONE; i++) {
             connection_t *connection = worker->events[i].udata;
 
             if (connection != NULL) {
                 connection_handle_event(connection, worker->events[i].events);
+            }
+        }
+        /* Reuse the batch end for the next wait's deadline and start time. */
+        now_ns = monotonic_ns();
+        if (measure_work) {
+            /* A batch can straddle either edge of the measurement window. */
+            uint64_t start_ns = work_start_ns > run->measurement_start_ns ?
+                work_start_ns : run->measurement_start_ns;
+            uint64_t end_ns = now_ns < run->measurement_end_ns ?
+                now_ns : run->measurement_end_ns;
+
+            if (end_ns > start_ns) {
+                worker->busy_ns += end_ns - start_ns;
             }
         }
     }

@@ -33,6 +33,8 @@ SCHEMA = 1
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
+# A generator thread may wait for a CPU at most this share of the window.
+GEN_WAIT_LIMIT = 0.02
 CGROUP_ROOT = '/sys/fs/cgroup'
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
 READY_MESSAGES = 2
@@ -263,21 +265,23 @@ def parse_stats(stderr):
 
 # ------------------------------------------------------------------- cell
 
-def generator_utilization(summary):
-    """CPU utilisation of the busiest generator thread in the window.
+def generator_utilization(summary, busy_poll=False):
+    """Share of the window used by the busiest generator thread.
 
-    One saturated thread limits the connections it serves even when the
-    others have time to spare, so the busiest thread decides."""
+    A busy-polling thread uses all of its CPU, so work time shows how close
+    it is to its limit. For a blocking thread, CPU time includes work done
+    inside the event wait."""
     duration = summary.get('duration_s')
     if not duration:
         return None
-    per_thread = summary.get('thread_cpu_s')
+    per_thread = summary.get('thread_busy_s') if busy_poll else None
+    per_thread = per_thread or summary.get('thread_cpu_s')
     if per_thread:
         busy = max(per_thread)
     else:
         cpu = summary.get('cpu') or {}
         busy = cpu.get('user_s', 0) + cpu.get('sys_s', 0)
-    return round(busy / duration, 3)
+    return busy / duration
 
 
 def cpu_delta(before, after):
@@ -299,6 +303,7 @@ def run_cell(cell, args, outdir, index):
         'size': size, 'conns': conns, 'recv_size': args.recv_size,
         'server_cpu': args.server_cpu, 'gen_cpu': args.gen_cpu,
         'gen_threads': args.gen_threads, 'gen_threads_effective': None,
+        'gen_busy_poll': not args.no_busy_poll,
         'valid': False, 'invalid_reasons': [],
     }
     server = subprocess.Popen(pinned([run_sh, variant], args.server_cpu),
@@ -327,6 +332,8 @@ def run_cell(cell, args, outdir, index):
                '--warmup', str(args.warmup), '--duration', str(args.duration),
                '--validate', args.validate, '--threads', str(args.gen_threads),
                '--label', '%s:%s' % (target, variant)]
+        if args.no_busy_poll:
+            cmd.append('--no-busy-poll')
         samples = {}
         metadata = None
         summary = None
@@ -361,14 +368,22 @@ def run_cell(cell, args, outdir, index):
         record['server_peak_rss_kib'] = proc_peak_rss_kib(server.pid)
         record['worker_cpus'] = (metadata or {}).get('worker_cpus')
 
-        record['generator_utilization'] = generator_utilization(summary)
+        utilization = generator_utilization(
+            summary, (metadata or {}).get('busy_poll') is True)
+        record['generator_utilization'] = \
+            None if utilization is None else round(utilization, 3)
         # A saturated generator measures itself, not the server. For a
         # subject that invalidates the run; for a control target the values
         # are kept and marked, because they show the generator's ceiling.
-        record['generator_bound'] = \
-            (record['generator_utilization'] or 0) >= GEN_SATURATION
+        record['generator_bound'] = (utilization or 0) >= GEN_SATURATION
         if record['generator_bound'] and role != 'control':
             record['invalid_reasons'].append('generator_saturated')
+        # A generator thread that waits for a CPU falls behind without
+        # looking busy, whatever the target.
+        waits = summary.get('thread_wait_s')
+        record['generator_wait_s'] = max(waits) if waits else None
+        if waits and max(waits) > GEN_WAIT_LIMIT * summary['duration_s']:
+            record['invalid_reasons'].append('generator_contended')
 
         if server.poll() is not None:
             record['invalid_reasons'].append('server_exited')
@@ -551,19 +566,24 @@ def cmd_report(args):
         'mixed sources: %s' % ', '.join(sorted(str(x) for x in sources))))
     run_args = env.get('args', {})
     print('- repetitions: %s, warmup %ss, duration %ss, read size %s, '
-          'up to %s generator threads, one per connection at most, seed %s\n'
+          'up to %s generator threads, one per connection at most, '
+          '%s, seed %s\n'
           % (run_args.get('repeat'), run_args.get('warmup'),
              run_args.get('duration'), run_args.get('recv_size'),
-             run_args.get('gen_threads') or 1, env.get('seed')))
+             run_args.get('gen_threads') or 1,
+             'blocking' if run_args.get('no_busy_poll', True) else 'busy polling',
+             env.get('seed')))
     print('Each value is the mean over valid runs, each run on a fresh '
           'server, with the half-width of its 95 %% confidence interval as a '
           'percentage of the mean. "!" marks a throughput or server-cost '
           'interval wider than \u00b1%g %%: more runs are needed for that '
           'row. server us/msg is the server\'s CPU time per message in the '
           'measurement window, and user %% its share of user time. rr '
-          'latencies are closed-loop. gen %% is the CPU utilisation of the '
-          'busiest generator thread; "gen-bound" marks control rows where the generator '
-          'saturated, so they show its ceiling rather than the server\'s.\n'
+          'latencies are closed-loop. gen %% uses work time when busy '
+          'polling and CPU time when blocking, as a share of the window '
+          'for the busiest generator thread. "gen-bound" marks '
+          'control rows where the generator saturated, so they show its '
+          'ceiling rather than the server\'s.\n'
           % args.ci_target)
     print('| target | mode | size | conns | valid | msgs/s | server us/msg '
           '| user % | p50 us | p99 us | gen % |')
@@ -656,6 +676,10 @@ def main(argv=None):
                      help='comma-separated CPUs for the server (Linux)')
     run.add_argument('--gen-cpu', type=cpu_list, default=None,
                      help='comma-separated CPUs for the generator (Linux)')
+    run.add_argument('--no-busy-poll', action='store_true',
+                     help='let generator threads block while waiting '
+                          '(over loopback the server then pays for waking '
+                          'them)')
     run.add_argument('--gen-threads', type=positive_int, default=None,
                      help='maximum generator threads (default: one per '
                           '--gen-cpu CPU, otherwise 1)')

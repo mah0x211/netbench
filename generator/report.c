@@ -103,7 +103,8 @@ report_metadata(run_t *run, int send_buffer, int receive_buffer)
 #else
     json_string(out, "unknown");
 #endif
-    (void)fprintf(out, ",\"threads\":%u,\"label\":", run->thread_count);
+    (void)fprintf(out, ",\"threads\":%u,\"busy_poll\":%s,\"label\":",
+                  run->thread_count, run->config.busy_poll ? "true" : "false");
     json_string(out, run->config.label);
     (void)fputs(",\"args\":{\"host\":", out);
     json_string(out, run->config.host);
@@ -215,6 +216,29 @@ report_histogram(FILE *out, const struct hdr_histogram *histogram)
 }
 
 static void
+report_thread_wait(const run_t *run)
+{
+    FILE *out = run->out;
+    uint32_t i;
+
+    for (i = 0; i < run->thread_count; i++) {
+        if (!run->workers[i]->wait_available) {
+            (void)fputs("null", out);
+            return;
+        }
+    }
+    (void)fputc('[', out);
+    for (i = 0; i < run->thread_count; i++) {
+        const worker_t *worker = run->workers[i];
+        double wait_s = (double)(worker->wait_end_ns - worker->wait_start_ns) /
+            1000000000.0;
+
+        (void)fprintf(out, "%s%.9g", i == 0 ? "" : ",", wait_s);
+    }
+    (void)fputc(']', out);
+}
+
+static void
 report_summary(run_t *run, const counters_t *total, const counters_t *run_totals,
                const struct hdr_histogram *latency, uint64_t eagain_writes)
 {
@@ -265,7 +289,15 @@ report_summary(run_t *run, const counters_t *total, const counters_t *run_totals
 
         (void)fprintf(out, "%s%.9g", i == 0 ? "" : ",", cpu_s);
     }
-    (void)fputs("]}\n", out);
+    (void)fputs("],\"thread_busy_s\":[", out);
+    for (i = 0; i < run->thread_count; i++) {
+        double busy_s = (double)run->workers[i]->busy_ns / 1000000000.0;
+
+        (void)fprintf(out, "%s%.9f", i == 0 ? "" : ",", busy_s);
+    }
+    (void)fputs("],\"thread_wait_s\":", out);
+    report_thread_wait(run);
+    (void)fputs("}\n", out);
 }
 
 static void
