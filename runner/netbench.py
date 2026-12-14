@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import conformance  # noqa: E402
 
 NBGEN = os.path.join(ROOT, 'build', 'generator', 'nbgen')
-SCHEMA = 2
+SCHEMA = 3
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
@@ -448,6 +448,29 @@ def parse_stats(stderr):
     return None
 
 
+def worker_stats_error(stats, workers):
+    entries = stats['workers']
+    if not isinstance(entries, list) or len(entries) != workers:
+        return 'expected an array of %d workers' % workers
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            return 'workers[%d] is not an object' % index
+        for key in ('enqueued', 'dequeued', 'closed', 'messages'):
+            value = entry.get(key)
+            if type(value) is not int or value < 0:
+                return 'workers[%d].%s must be a non-negative integer' % (
+                    index, key)
+        if entry['enqueued'] != entry['dequeued']:
+            return 'workers[%d] enqueued and dequeued counts differ' % index
+        if entry['closed'] > entry['dequeued']:
+            return 'workers[%d] closed more than it dequeued' % index
+    messages = stats.get('messages')
+    if (type(messages) is not int or
+            sum(entry['messages'] for entry in entries) != messages):
+        return 'worker message counts do not sum to the total'
+    return None
+
+
 # ------------------------------------------------------------------- cell
 
 def generator_utilization(summary, busy_poll=False):
@@ -476,16 +499,18 @@ def cpu_delta(before, after):
 
 
 def run_cell(cell, args, outdir, index):
-    target, variant, role, mode, size, conns, rep = cell
+    target, variant, role, mode, size, conns, workers, rep = cell
     host = args.host
     port = free_port(host)
     env = dict(os.environ, NETBENCH_HOST=host, NETBENCH_PORT=str(port),
-               NETBENCH_STATS='1', NETBENCH_RECV_SIZE=str(args.recv_size))
+               NETBENCH_STATS='1', NETBENCH_RECV_SIZE=str(args.recv_size),
+               NETBENCH_WORKERS=str(workers))
     run_sh = os.path.join(ROOT, 'targets', target, 'run.sh')
     record = {
         'type': 'cell', 'schema': SCHEMA, 'index': index, 'repeat': rep,
         'target': target, 'variant': variant, 'role': role, 'mode': mode,
-        'size': size, 'conns': conns, 'recv_size': args.recv_size,
+        'size': size, 'conns': conns, 'workers': workers,
+        'recv_size': args.recv_size,
         'server_cpu': args.server_cpu, 'gen_cpu': args.gen_cpu,
         'gen_threads': args.gen_threads, 'gen_threads_effective': None,
         'gen_busy_poll': not args.no_busy_poll,
@@ -631,6 +656,10 @@ def run_cell(cell, args, outdir, index):
             if mismatch:
                 record['invalid_reasons'].append('stats_mismatch')
                 record['stats_mismatch'] = mismatch
+            if 'workers' in stats:
+                record['server_workers'] = stats['workers']
+                if worker_stats_error(stats, workers) is not None:
+                    record['invalid_reasons'].append('workers_stats_mismatch')
         elif role == 'control':
             record['invalid_reasons'].append('stats_missing')
         record['valid'] = not record['invalid_reasons']
@@ -647,7 +676,9 @@ def build_cells(variants, args):
         for mode in args.modes:
             for size in args.sizes:
                 for conns in (args.conns if mode == 'rr' else [1]):
-                    cells.append((target, variant, role, mode, size, conns))
+                    cells.extend(
+                        (target, variant, role, mode, size, conns, workers)
+                        for workers in args.workers)
     return cells
 
 
@@ -689,7 +720,7 @@ def cmd_run(args):
             rng.shuffle(order)
             for cell in order:
                 index += 1
-                print('[%d/%d] rep %d %s:%s %s size=%d conns=%d'
+                print('[%d/%d] rep %d %s:%s %s size=%d conns=%d workers=%d'
                       % (index, len(cells) * args.repeat, rep + 1, *cell[:2],
                          *cell[3:]), flush=True)
                 record = run_cell(cell + (rep,), args, outdir, index)
@@ -759,6 +790,12 @@ def latency_us(r, p):
     return lat_ns[p] / 1000 if lat_ns else None
 
 
+def worker_imbalance(workers):
+    messages = [worker['messages'] for worker in workers]
+    least = min(messages)
+    return max(messages) / least if least else float('inf')
+
+
 def cmd_report(args):
     path = os.path.join(args.dir, 'runs.ndjson')
     with open(path) as f:
@@ -768,8 +805,16 @@ def cmd_report(args):
 
     groups = {}
     for r in cells:
-        key = (r['target'], r['variant'], r['mode'], r['size'], r['conns'])
+        key = (r['target'], r['variant'], r['mode'], r['size'], r['conns'],
+               r.get('workers', 1))
         groups.setdefault(key, []).append(r)
+
+    baselines = {}
+    for key, runs in groups.items():
+        if key[-1] == 1:
+            rates = [r['summary']['msgs_per_s'] for r in runs if r['valid']]
+            if rates:
+                baselines[key[:-1]] = statistics.fmean(rates)
 
     source_labels = {
         'cgroup': 'cgroup v2 cpu.stat',
@@ -823,15 +868,20 @@ def cmd_report(args):
           'polling and CPU time when blocking, as a share of the window '
           'for the busiest generator thread. "gen-bound" marks '
           'control rows where the generator saturated, so they show its '
-          'ceiling rather than the server\'s.\n'
+          'ceiling rather than the server\'s. scaling efficiency is msgs/s '
+          'divided by the worker count times msgs/s of the same row with '
+          'one worker. imbalance is, for targets that report per-worker '
+          'statistics, the largest worker\'s message count over the '
+          'smallest\'s.\n'
           % args.ci_target)
-    print('| target | mode | size | conns | valid | msgs/s | server us/msg '
-          '| user % | p50 us | p99 us | gen % |')
-    print('|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+    print('| target | mode | size | conns | workers | valid | msgs/s '
+          '| server us/msg | user % | p50 us | p99 us | gen % '
+          '| scaling efficiency | imbalance |')
+    print('|---|---|' + '---:|' * 12)
     for key in sorted(groups):
         runs = groups[key]
         ok = [r for r in runs if r['valid']]
-        target, variant, mode, size, conns = key
+        target, variant, mode, size, conns, workers = key
         wide = []
 
         def col(get, digits=1, check=False):
@@ -852,18 +902,30 @@ def cmd_report(args):
                 col(lambda r: latency_us(r, 'p50')),
                 col(lambda r: latency_us(r, 'p99')),
                 col(lambda r: 100 * r['generator_utilization'], 0))
-        print('| %s:%s%s%s | %s | %d | %d | %d/%d | %s | %s | %s | %s | %s '
-              '| %s |'
+        baseline = baselines.get(key[:-1])
+        efficiency = ''
+        if ok and workers == 1:
+            efficiency = '1.00'
+        elif ok and baseline:
+            throughput = statistics.fmean(r['summary']['msgs_per_s']
+                                          for r in ok)
+            efficiency = fmt(throughput / (workers * baseline), 2)
+        ratios = [worker_imbalance(r['server_workers']) for r in ok
+                  if 'server_workers' in r]
+        imbalance = fmt(statistics.fmean(ratios), 2) if ratios else ''
+        print('| %s:%s%s%s | %s | %d | %d | %d | %d/%d | %s | %s | %s | %s '
+              '| %s | %s | %s | %s |'
               % (target, variant, ' (gen-bound)' if bound else '',
-                 ' !' if wide else '', mode, size, conns, len(ok), len(runs),
-                 *cols))
+                 ' !' if wide else '', mode, size, conns, workers,
+                 len(ok), len(runs), *cols, efficiency, imbalance))
     invalid = [r for r in cells if not r['valid']]
     if invalid:
         print('\nInvalid runs:\n')
         for r in invalid:
-            print('- cell %d %s:%s %s size=%d conns=%d: %s'
+            print('- cell %d %s:%s %s size=%d conns=%d workers=%d: %s'
                   % (r['index'], r['target'], r['variant'], r['mode'],
-                     r['size'], r['conns'], ', '.join(r['invalid_reasons'])))
+                     r['size'], r['conns'], r.get('workers', 1),
+                     ', '.join(r['invalid_reasons'])))
     return 0
 
 
@@ -871,6 +933,14 @@ def cmd_report(args):
 
 def int_list(text):
     return [int(x) for x in text.split(',') if x]
+
+
+def positive_int_list(text):
+    values = int_list(text)
+    if not values or min(values) < 1:
+        raise argparse.ArgumentTypeError('expected positive integers: %r'
+                                         % text)
+    return values
 
 
 def cpu_list(text):
@@ -905,6 +975,8 @@ def main(argv=None):
                                                         65536])
     run.add_argument('--conns', type=int_list, default=[1, 16, 256],
                      help='rr connection counts (stream always uses 1)')
+    run.add_argument('--workers', type=positive_int_list, default=[1],
+                     help='comma-separated server worker counts (default: 1)')
     run.add_argument('--repeat', type=positive_int, default=5)
     run.add_argument('--warmup', type=float, default=2)
     run.add_argument('--duration', type=float, default=3)
@@ -943,6 +1015,9 @@ def main(argv=None):
             print('%s:%s (%s)' % (target, variant, role))
         return 0
     if args.command == 'run':
+        if (args.server_cpu is not None and
+                max(args.workers) > len(args.server_cpu.split(','))):
+            run.error('--workers exceeds the number of --server-cpu CPUs')
         if pinning_available():
             if (args.server_cpu is None) != (args.gen_cpu is None):
                 run.error('--server-cpu and --gen-cpu must be given together')

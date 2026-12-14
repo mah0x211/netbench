@@ -30,17 +30,18 @@ python3 runner/netbench.py report results/<timestamp>
 ```
 
 `netbench.py run` measures every combination of target variant, mode, message
-size and connection count. Defaults: mode `rr`, sizes 64, 1024, 16384 and 65536
-bytes, 1, 16 and 256 connections, 2 s warmup, 3 s measurement and 5
-repetitions; add `--modes rr,stream` to include `stream`, which uses one
-connection. The generator starts at most one thread per connection and
-divides the connections among its threads. The requested thread count defaults
-to one per CPU in `--gen-cpu`, or one if no list is given. `--gen-threads`
-overrides that default. On Linux the generator pins each thread to its own CPU
-when the CPU list has at least as many CPUs as threads. With `taskset`
-available, the runner requires both CPU lists when using either, keeps the
-lists disjoint, and limits `--gen-threads` to the number of CPUs in
-`--gen-cpu`. See `netbench.py run --help` for the options. Results go to
+size, connection count and server worker count (`--workers`). Defaults: mode
+`rr`, sizes 64, 1024, 16384 and 65536 bytes, 1, 16 and 256 connections, one
+worker, 2 s warmup, 3 s measurement and 5 repetitions; add `--modes rr,stream`
+to include `stream`, which uses one connection. The generator starts at most
+one thread per connection and divides the connections among its threads. The
+requested thread count defaults to one per CPU in `--gen-cpu`, or one if no
+list is given. `--gen-threads` overrides that default. On Linux the generator
+pins each thread to its own CPU when the CPU list has at least as many CPUs as
+threads. With `taskset` available, the runner requires both CPU lists when
+using either, keeps the lists disjoint, limits `--gen-threads` to the number of
+CPUs in `--gen-cpu`, and allows no more workers than CPUs in `--server-cpu`.
+See `netbench.py run --help` for the options. Results go to
 `results/<timestamp>/runs.ndjson`, with the raw `nbgen` output of each
 measurement next to it.
 
@@ -92,6 +93,16 @@ the server with microsecond resolution. When no cgroup can be created or its
 `cpu.stat` lacks the cgroup v2 counters (see `--cgroup`), it falls back to
 `/proc`, which counts in clock ticks and only the server's main process. macOS
 reports no server CPU time.
+
+With more than one worker the report also shows how throughput scales: the
+throughput divided by the worker count times the throughput of the same
+measurement with one worker. Each worker needs a server CPU of its own, and
+over loopback the generator needs roughly as many CPUs again to keep up, or
+the generator's limit is measured instead (the runner marks such runs). The
+reference server hands connections to its workers in turn and reports how
+many messages each handled, so the report shows how unevenly a target spreads
+its load. Worker scaling is measured on Linux; macOS gives no CPU pinning or
+server CPU time.
 
 Each measurement starts a fresh server, and the order of measurements is
 shuffled in every repetition so that drift over time does not favour one
