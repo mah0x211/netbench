@@ -15,8 +15,8 @@ results come from the servers rather than from the clients that drive them.
 - A C11 compiler, GNU make 3.81 or later
 - Python 3.10 or later (standard library only)
 - `curl` and `tar` to fetch the pinned HdrHistogram_c sources and the targets'
-  toolchains (each target fetches its own pinned toolchain, such as Go, so no
-  system installation is used)
+  toolchains (each target fetches its own pinned toolchain, such as Go or
+  Node, so no system installation is used)
 - Perl 5, which OpenResty's build needs
 - On Linux, `taskset` (util-linux) to pin the server and the generator to CPUs
 
@@ -159,6 +159,6 @@ the kernel's TCP stack, not network capacity.
 | `generator/` | `nbgen` load generator |
 | `lib/` | protocol codec and readiness layer shared by the C programs |
 | `runner/` | measurement runner and report |
-| `targets/` | benchmark targets: `c-ref` (C reference server), `go` (Go standard library), `openresty` (OpenResty stream server) |
+| `targets/` | benchmark targets: `c-ref` (C reference server), `go` (Go standard library), `openresty` (OpenResty stream server), `node` (Node net with cluster) |
 | `tests/` | checks run by `make check` |
 | `scripts/` | dependency fetching |
