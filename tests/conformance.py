@@ -14,7 +14,7 @@ import time
 
 MAGIC = 0x4E455442
 HDR = struct.Struct('>IIQ')
-MAX_PAYLOAD = 65536
+MAX_PAYLOAD = 65520
 GOLDEN = 0x9E3779B97F4A7C15
 MASK64 = (1 << 64) - 1
 
@@ -71,7 +71,7 @@ def expect_closed(sock, what):
     except socket.timeout:
         raise Failure('%s: connection still open' % what)
     if data:
-        raise Failure('%s: server replied instead of closing' % what)
+        raise Failure('%s: server sent more than it read' % what)
 
 
 def case_ready(ctx):
@@ -101,7 +101,8 @@ def case_boundary_sizes(ctx):
 
 
 def case_pipelined(ctx):
-    sizes = [0, 1, 15, 16, 17, 255, 1000, 4096, 65535, MAX_PAYLOAD, 3, 0]
+    sizes = [0, 1, 15, 16, 17, 255, 1000, 4096, MAX_PAYLOAD - 1, MAX_PAYLOAD,
+             3, 0]
     stream = b''.join(message(n, 100 + i) for i, n in enumerate(sizes))
     with connect(*ctx) as sock:
         sock.sendall(stream)
@@ -144,26 +145,25 @@ def case_concurrent(ctx):
             sock.close()
 
 
-def case_bad_magic(ctx):
-    with connect(*ctx) as sock:
-        sock.sendall(header(4, 1, magic=0x4E455441) + b'abcd')
-        expect_closed(sock, 'bad magic')
+def case_uninterpreted(ctx):
+    """The server echoes bytes that are not a valid message."""
+    for what, data in (('bad magic', header(4, 1, magic=0x4E455441) + b'abcd'),
+                       ('payload_length %d' % (MAX_PAYLOAD + 1),
+                        header(MAX_PAYLOAD + 1, 1))):
+        with connect(*ctx) as sock:
+            sock.sendall(data)
+            expect_echo(sock, data, what)
 
 
-def case_bad_length(ctx):
-    with connect(*ctx) as sock:
-        sock.sendall(header(MAX_PAYLOAD + 1, 1))
-        expect_closed(sock, 'payload_length 65537')
-
-
-def case_truncated_payload(ctx):
+def case_end_of_file(ctx):
+    """The server echoes what it read before EOF, then closes."""
     partial = message(32, 1)[:HDR.size + 8]
     with connect(*ctx) as sock:
         # The final bytes and EOF can arrive in the same readiness event.
         sock.sendall(partial)
         sock.shutdown(socket.SHUT_WR)
-        if sock.recv(1):
-            raise Failure('truncated payload: server replied instead of closing')
+        expect_echo(sock, partial, 'truncated message')
+        expect_closed(sock, 'after EOF')
 
 
 def case_still_serving(ctx):
@@ -177,9 +177,8 @@ CASES = [
     ('pipelined', case_pipelined),
     ('backpressure', case_backpressure),
     ('concurrent', case_concurrent),
-    ('bad_magic', case_bad_magic),
-    ('bad_length', case_bad_length),
-    ('truncated_payload', case_truncated_payload),
+    ('uninterpreted', case_uninterpreted),
+    ('end_of_file', case_end_of_file),
     ('still_serving', case_still_serving),
 ]
 

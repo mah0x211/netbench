@@ -41,8 +41,9 @@ GEN_WAIT_LIMIT = 0.02
 BOUNDARY_LAG_LIMIT = 0.001
 CGROUP_ROOT = '/sys/fs/cgroup'
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
-READY_MESSAGES = 2
 READY_BYTES = 2 * 16 + 1
+# The largest read a target may be asked to make, one largest message.
+MAX_RECV_SIZE = 65536
 
 
 # ---------------------------------------------------------------- targets
@@ -455,7 +456,7 @@ def worker_stats_error(stats, workers):
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             return 'workers[%d] is not an object' % index
-        for key in ('enqueued', 'dequeued', 'closed', 'messages'):
+        for key in ('enqueued', 'dequeued', 'closed', 'bytes_in'):
             value = entry.get(key)
             if type(value) is not int or value < 0:
                 return 'workers[%d].%s must be a non-negative integer' % (
@@ -464,10 +465,10 @@ def worker_stats_error(stats, workers):
             return 'workers[%d] enqueued and dequeued counts differ' % index
         if entry['closed'] > entry['dequeued']:
             return 'workers[%d] closed more than it dequeued' % index
-    messages = stats.get('messages')
-    if (type(messages) is not int or
-            sum(entry['messages'] for entry in entries) != messages):
-        return 'worker message counts do not sum to the total'
+    bytes_in = stats.get('bytes_in')
+    if (type(bytes_in) is not int or
+            sum(entry['bytes_in'] for entry in entries) != bytes_in):
+        return 'worker byte counts do not sum to the total'
     return None
 
 
@@ -647,7 +648,6 @@ def run_cell(cell, args, outdir, index):
         if stats is not None:
             totals = summary.get('totals') or {}
             expect = {
-                'messages': totals.get('messages', -1) + READY_MESSAGES,
                 'bytes_in': totals.get('bytes_out', -1) + READY_BYTES,
                 'bytes_out': totals.get('bytes_in', -1) + READY_BYTES,
             }
@@ -795,9 +795,9 @@ def latency_us(r, p):
 
 
 def worker_imbalance(workers):
-    messages = [worker['messages'] for worker in workers]
-    least = min(messages)
-    return max(messages) / least if least else float('inf')
+    counts = [worker['bytes_in'] for worker in workers]
+    least = min(counts)
+    return max(counts) / least if least else float('inf')
 
 
 def cmd_report(args):
@@ -875,8 +875,7 @@ def cmd_report(args):
           'ceiling rather than the server\'s. scaling efficiency is msgs/s '
           'divided by the worker count times msgs/s of the same row with '
           'one worker. imbalance is, for targets that report per-worker '
-          'statistics, the largest worker\'s message count over the '
-          'smallest\'s.\n'
+          'statistics, the most bytes one worker read over the fewest.\n'
           % args.ci_target)
     print('| target | mode | size | conns | workers | valid | msgs/s '
           '| server us/msg | user % | p50 us | p99 us | gen % '
@@ -965,6 +964,14 @@ def positive_int(text):
     return value
 
 
+def recv_size(text):
+    value = positive_int(text)
+    if value > MAX_RECV_SIZE:
+        raise argparse.ArgumentTypeError('must be at most %d: %r'
+                                         % (MAX_RECV_SIZE, text))
+    return value
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest='command', required=True)
@@ -976,7 +983,9 @@ def main(argv=None):
     run.add_argument('--modes', type=lambda s: s.split(','),
                      default=['rr'])
     run.add_argument('--sizes', type=int_list, default=[64, 1024, 16384,
-                                                        65536])
+                                                        65536],
+                     help='message sizes in bytes, header included '
+                          '(16 to 65536)')
     run.add_argument('--conns', type=int_list, default=[1, 16, 256],
                      help='rr connection counts (stream always uses 1)')
     run.add_argument('--workers', type=positive_int_list, default=[1],
@@ -984,9 +993,9 @@ def main(argv=None):
     run.add_argument('--repeat', type=positive_int, default=5)
     run.add_argument('--warmup', type=float, default=2)
     run.add_argument('--duration', type=float, default=3)
-    run.add_argument('--recv-size', type=positive_int, default=16384,
-                     help='largest read a target may request at once '
-                          '(NETBENCH_RECV_SIZE)')
+    run.add_argument('--recv-size', type=recv_size, default=16384,
+                     help='largest read a target may request at once, '
+                          '1 to %d (NETBENCH_RECV_SIZE)' % MAX_RECV_SIZE)
     run.add_argument('--validate', choices=['full', 'header'], default='header')
     run.add_argument('--server-cpu', type=cpu_list, default=None,
                      help='comma-separated CPUs for the server (Linux)')

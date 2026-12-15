@@ -37,13 +37,8 @@ bounded() {
 }
 workers=$(bounded NETBENCH_WORKERS "${NETBENCH_WORKERS:-1}" 1024) || exit 2
 recv_size=$(bounded NETBENCH_RECV_SIZE "${NETBENCH_RECV_SIZE:-16384}" \
-    1073741824) || exit 2
+    65536) || exit 2
 port=$(bounded NETBENCH_PORT "${NETBENCH_PORT:-}" 65535) || exit 2
-# The handler never needs more than one largest message (a 16-byte header
-# and 65536 bytes of payload) in its buffer, which every connection allocates.
-if [ "$recv_size" -gt 65552 ]; then
-    recv_size=65552
-fi
 host=${NETBENCH_HOST:-127.0.0.1}
 case "$host" in
 *:*) listen="[$host]:$port" ;;

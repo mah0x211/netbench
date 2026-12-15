@@ -5,7 +5,9 @@
 
 #define NBP_MAGIC 0x4e455442u
 #define NBP_HDR_LEN 16
-#define NBP_MAX_PAYLOAD 65536u
+/* The largest message, header included, and so the largest payload. */
+#define NBP_MAX_MESSAGE 65536u
+#define NBP_MAX_PAYLOAD (NBP_MAX_MESSAGE - NBP_HDR_LEN)
 
 typedef struct {
     uint32_t magic;

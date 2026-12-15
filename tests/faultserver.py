@@ -1,64 +1,48 @@
 #!/usr/bin/env python3
-"""netbench protocol echo server with injectable faults, used to test the checker.
+"""netbench echo server with injectable faults, used to test the checker.
 
-Mode "ok" is a correct server; every other mode breaks one rule of the
-protocol, and the conformance checker must reject it.
+Mode "ok" is a correct server, which echoes every byte it reads; every other
+mode breaks one rule, and the conformance checker must reject it.
 """
 import argparse
 import socket
-import struct
 import sys
 import threading
 
-MAGIC = 0x4E455442
-HDR = struct.Struct('>IIQ')
-MAX_PAYLOAD = 65536
+MAGIC = b'NETB'
 
-MODES = ('ok', 'reorder', 'badlen', 'corrupt', 'noclose', 'reject_max')
-
-
-def recv_exact(conn, size):
-    buf = bytearray()
-    while len(buf) < size:
-        data = conn.recv(size - len(buf))
-        if not data:
-            return None
-        buf += data
-    return bytes(buf)
+MODES = ('ok', 'reorder', 'corrupt', 'short', 'interpret', 'noclose')
 
 
 def serve(conn, mode):
     held = None
+    first = True
     with conn:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         while True:
-            hdr = recv_exact(conn, HDR.size)
-            if hdr is None:
-                break
-            magic, length, req_id = HDR.unpack(hdr)
-            if magic != MAGIC or length > MAX_PAYLOAD:
+            data = conn.recv(16384)
+            if not data:
                 if mode == 'noclose':
-                    # Wrongly keep the connection open and silent.
-                    while conn.recv(65536):
-                        pass
+                    # Wrongly keep the connection open after EOF.
+                    threading.Event().wait()
                 break
-            if mode == 'reject_max' and length == MAX_PAYLOAD:
+            if first and mode == 'interpret' and data[:4] != MAGIC[:len(data)]:
+                # Wrongly close on bytes that are not a valid header.
                 break
-            body = recv_exact(conn, length) if length else b''
-            if body is None:
-                break
-            reply = hdr + body
-            if mode == 'badlen':
-                reply = HDR.pack(magic, length ^ 1, req_id) + body
-            elif mode == 'corrupt' and length:
-                reply = hdr + bytes((body[0] ^ 0xFF,)) + body[1:]
+            first = False
+            if mode == 'corrupt':
+                data = bytes((data[0] ^ 0xFF,)) + data[1:]
+            elif mode == 'short':
+                # Drop the last byte of a read of more than one byte.
+                data = data[:-1] if len(data) > 1 else data
             elif mode == 'reorder':
-                # Swap each pair of replies; visible only when pipelined.
+                # Swap each pair of reads; visible when they hold different
+                # bytes, as pipelined messages do.
                 if held is None:
-                    held = reply
+                    held = data
                     continue
-                reply, held = reply + held, None
-            conn.sendall(reply)
+                data, held = data + held, None
+            conn.sendall(data)
         if held is not None:
             conn.sendall(held)
 

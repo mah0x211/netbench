@@ -26,7 +26,6 @@ import conformance  # noqa: E402
 from check_targets import free_port, parse_stats  # noqa: E402
 
 # conformance.wait_ready() exchanges two messages (0 and 1 byte payloads).
-READY_MESSAGES = 2
 READY_BYTES = 2 * 16 + 1
 SHORT = ['--warmup', '0.2', '--duration', '0.5', '--interval', '0.25']
 
@@ -176,8 +175,7 @@ def check_target_run(nbgen, target, variant, mode, threads, busy_poll, extra,
         stats = parse_stats(stderr)
         if stats is None:
             raise Failure('no server statistics')
-        expect = {'messages': totals['messages'] + READY_MESSAGES,
-                  'bytes_in': totals['bytes_out'] + READY_BYTES,
+        expect = {'bytes_in': totals['bytes_out'] + READY_BYTES,
                   'bytes_out': totals['bytes_in'] + READY_BYTES}
         diff = {k: (stats[k], v) for k, v in expect.items() if stats[k] != v}
         if diff:
@@ -215,7 +213,7 @@ def check_faults(nbgen, temp):
     cases = (
         ('corrupt', ['--mode', 'rr', '--size', '64', '--conns', '2',
                      '--threads', '2'], ''),
-        ('badlen', ['--mode', 'rr', '--size', '64', '--conns', '2'], ''),
+        ('short', ['--mode', 'stream', '--size', '64'], ''),
         ('reorder', ['--mode', 'stream', '--size', '64'], ''),
         ('reorder', ['--mode', 'rr', '--size', '64', '--conns', '2',
                      '--threads', '2', '--timeout', '1'], 'no progress'),
@@ -251,6 +249,8 @@ def check_usage(nbgen):
     for args in (['--mode', 'bogus', '--port', '1'],
                  ['--mode', 'rr'],
                  ['--mode', 'rr', '--port', '1', '--size', '65537'],
+                 # A message is never shorter than its header.
+                 ['--mode', 'rr', '--port', '1', '--size', '15'],
                  ['--mode', 'rr', '--port', '1', '--size', '64',
                   '--threads', '0'],
                  # Two workers would preallocate 1026 interval histograms.

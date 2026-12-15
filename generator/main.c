@@ -152,10 +152,11 @@ parse_arguments(int argc, char **argv, config_t *config)
             mode_set = true;
             break;
         case OPT_SIZE:
-            if (parse_u64(optarg, 0, NBP_MAX_PAYLOAD, &parsed) != 0) {
+            /* The size of a whole message, header included. */
+            if (parse_u64(optarg, NBP_HDR_LEN, NBP_MAX_MESSAGE, &parsed) != 0) {
                 return -1;
             }
-            config->payload_size = (uint32_t)parsed;
+            config->payload_size = (uint32_t)parsed - NBP_HDR_LEN;
             size_set = true;
             break;
         case OPT_CONNS:

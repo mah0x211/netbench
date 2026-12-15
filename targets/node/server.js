@@ -6,10 +6,8 @@
 const cluster = require('node:cluster');
 const net = require('node:net');
 
-const HDR_LEN = 16;
-const MAGIC = 0x4e455442;
-const MAX_PAYLOAD = 65536;
-const MAX_MESSAGE = HDR_LEN + MAX_PAYLOAD;
+// One largest message, header included.
+const MAX_RECV_SIZE = 65536;
 
 function fail(message) {
   process.stderr.write(`server.js: ${message}\n`);
@@ -35,7 +33,7 @@ function primary() {
   else fail(`unknown variant '${variant}'`);
   const count = bounded('NETBENCH_WORKERS', 1, 1024);
   bounded('NETBENCH_PORT', undefined, 65535);
-  bounded('NETBENCH_RECV_SIZE', 16384, 1073741824);
+  bounded('NETBENCH_RECV_SIZE', 16384, MAX_RECV_SIZE);
 
   const workers = [];
   const stats = new Array(count).fill(null);
@@ -45,18 +43,16 @@ function primary() {
 
   function finish() {
     if (process.env.NETBENCH_STATS === '1') {
-      const total = { connections: 0, messages: 0, bytes_in: 0, bytes_out: 0 };
+      const total = { connections: 0, bytes_in: 0, bytes_out: 0 };
       const perWorker = stats.map((s) => {
-        s = s || { connections: 0, messages: 0, bytes_in: 0, bytes_out: 0,
-          closed: 0 };
+        s = s || { connections: 0, bytes_in: 0, bytes_out: 0, closed: 0 };
         total.connections += s.connections;
-        total.messages += s.messages;
         total.bytes_in += s.bytes_in;
         total.bytes_out += s.bytes_out;
         // Connections reach a worker without a queue, so each one it
         // accepts counts as both queued and taken.
         return { enqueued: s.connections, dequeued: s.connections,
-          closed: s.closed, messages: s.messages };
+          closed: s.closed, bytes_in: s.bytes_in };
       });
       // Exit once the line is written: stderr may be an asynchronous pipe.
       process.stderr.write(JSON.stringify({ netbench_stats: 1, ...total,
@@ -117,11 +113,8 @@ function primary() {
 function worker() {
   const port = bounded('NETBENCH_PORT', undefined, 65535);
   const host = process.env.NETBENCH_HOST || '127.0.0.1';
-  // One read never needs more than one largest message.
-  const recvSize = Math.min(bounded('NETBENCH_RECV_SIZE', 16384, 1073741824),
-    MAX_MESSAGE);
-  const stats = { connections: 0, messages: 0, bytes_in: 0, bytes_out: 0,
-    closed: 0 };
+  const recvSize = bounded('NETBENCH_RECV_SIZE', 16384, MAX_RECV_SIZE);
+  const stats = { connections: 0, bytes_in: 0, bytes_out: 0, closed: 0 };
   const open = new Set();
   let stopping = false;
 
@@ -133,97 +126,36 @@ function worker() {
   function serve(accepted) {
     // net.Server reads accepted sockets into 64 KiB buffers and takes no
     // onread option. Take the handle before the socket starts reading and
-    // wrap it the way net.Server does, reading straight into pending with at
-    // most wanted bytes a read.
+    // wrap it the way net.Server does, with a buffer of recvSize as the most
+    // one read may fill.
     const handle = accepted._handle;
     accepted._handle = null;
     stats.connections++;
 
-    // Bytes read but not yet handled. There is room for an unfinished message
-    // and one more read after it, so that the unfinished message is moved to
-    // the front only when the space after it is too small for a read, not
-    // before every read. A read takes at most recvSize bytes, and never more
-    // than one largest message.
-    const wanted = Math.min(recvSize, MAX_MESSAGE);
-    const pending = Buffer.allocUnsafe(2 * MAX_MESSAGE);
-    let start = 0;
-    let end = 0;
-    // writing: a response is still queued; stalled: reading was stopped.
-    let writing = false;
-    let stalled = false;
     let socket = null;
-
-    // Handle the complete messages in pending, one at a time. Return false
-    // when a response is still being written: the rest waits for it.
-    function handle_messages() {
-      while (end - start >= HDR_LEN) {
-        if (pending.readUInt32BE(start) !== MAGIC) {
-          socket.destroy();
-          return false;
-        }
-        const len = pending.readUInt32BE(start + 4);
-        if (len > MAX_PAYLOAD) {
-          socket.destroy();
-          return false;
-        }
-        const size = HDR_LEN + len;
-        if (end - start < size) break;
-
-        // The response is the message itself: write it from pending with one
-        // call, and leave pending alone until the write completes.
-        const at = start;
-        start += size;
-        stats.messages++;
-        stats.bytes_out += size;
-        let waiting = false;
-        socket.write(pending.subarray(at, at + size), (err) => {
-          // The callback also runs, later, for a write that completed at
-          // once; only one that left bytes queued holds the rest back.
-          if (!waiting) return;
-          writing = false;
-          if (err || socket.destroyed) return;
-          if (handle_messages() && stalled) {
-            stalled = false;
-            // The next read's buffer was taken when reading stopped, and the
-            // bytes not yet handled may have moved since: point it after them.
-            socket._handle.useUserBuffer(pending.subarray(end, end + wanted));
-            socket.resume();
-          }
-        });
-        // A write that failed at once has destroyed the socket.
-        if (socket.destroyed) return false;
-        if (socket.writableLength > 0) {
-          waiting = true;
-          writing = true;
-          return false;
-        }
-      }
-      if (start === end) {
-        start = end = 0;
-      } else if (pending.length - end < wanted) {
-        // The unfinished message is shorter than one largest message, so
-        // after the move the read and the rest of the message fit.
-        pending.copy(pending, 0, start, end);
-        end -= start;
-        start = 0;
-      }
-      return true;
-    }
-
     socket = new net.Socket({
       handle,
       readable: true,
       writable: true,
       onread: {
-        // Each read goes straight into pending, after the bytes not yet
-        // handled; handle_messages leaves room for it.
-        buffer: () => pending.subarray(end, end + wanted),
-        // Returning false pauses reading until the response is written.
-        callback(nread) {
+        buffer: Buffer.allocUnsafe(recvSize),
+        // Echo every byte read with one write. The next read reuses the
+        // buffer, so a write that leaves bytes queued stops reading until it
+        // completes: returning false pauses reading.
+        callback(nread, buf) {
           stats.bytes_in += nread;
-          end += nread;
-          if (writing || !handle_messages()) {
-            stalled = true;
+          stats.bytes_out += nread;
+          let waiting = false;
+          socket.write(buf.subarray(0, nread), (err) => {
+            // The callback also runs, later, for a write that completed at
+            // once; only one that left bytes queued paused reading.
+            if (!waiting || err || socket.destroyed) return;
+            socket.resume();
+          });
+          // A write that failed at once has destroyed the socket.
+          if (socket.destroyed) return false;
+          if (socket.writableLength > 0) {
+            waiting = true;
             return false;
           }
           return true;

@@ -13,10 +13,10 @@ SERVER = os.path.join(HERE, 'faultserver.py')
 EXPECT = {
     'ok': True,
     'reorder': False,
-    'badlen': False,
     'corrupt': False,
+    'short': False,
+    'interpret': False,
     'noclose': False,
-    'reject_max': False,
 }
 
 

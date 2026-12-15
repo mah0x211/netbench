@@ -2,29 +2,24 @@
 
 The netbench protocol is a request/response protocol carried over a byte
 stream. Every message consists of a 16-byte header followed immediately by its
-payload. Header fields are unsigned integers in network byte order (big
+payload, 65536 bytes at most in all. Header fields are unsigned integers in network byte order (big
 endian):
 
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 4 | `magic` | `0x4e455442` (ASCII `NETB`) |
-| 4 | 4 | `payload_length` | Payload size in bytes, from 0 through 65536 inclusive |
+| 4 | 4 | `payload_length` | Payload size in bytes, from 0 through 65520 inclusive |
 | 8 | 8 | `request_id` | Opaque request identifier |
 
-The payload is exactly `payload_length` bytes. Its content and `request_id` are
-opaque to the server.
+The payload is exactly `payload_length` bytes.
 
 ## Server behavior
 
-For each valid request, the server echoes the 16-byte header and payload byte
-for byte. Responses preserve request order within each connection.
-
-Servers must handle fragmented reads, coalesced or pipelined requests, and
-partial writes. TCP read boundaries are never message boundaries; TLS record
-boundaries will not be message boundaries when TLS support is added.
-
-If `magic` is invalid or `payload_length` is greater than 65536, the server
-closes the connection without replying to that message.
+The server echoes every byte it reads, in order, without interpreting it: the
+reply to a message is the message itself. The header lets the generator find
+message boundaries in the replies and match each reply to its request. TCP
+read boundaries are never message boundaries; TLS record boundaries will not
+be message boundaries when TLS support is added.
 
 ## Generator payload convention
 
