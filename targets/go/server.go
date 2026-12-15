@@ -90,7 +90,13 @@ func serveConnection(conn *net.TCPConn, recvSize int, stats *serverStats) {
 		return
 	}
 
-	var buf [headerSize + maxPayloadSize]byte
+	// Room for an unfinished message and one more read after it, so that the
+	// unfinished message is moved to the front only when the space after it
+	// is too small for a read, not before every read.
+	const maxMessage = headerSize + maxPayloadSize
+	var buf [2 * maxMessage]byte
+	// Read at most recvSize bytes, and never more than one largest message.
+	wanted := min(recvSize, maxMessage)
 	start, received := 0, 0
 	for {
 		for received-start >= headerSize {
@@ -117,13 +123,12 @@ func serveConnection(conn *net.TCPConn, recvSize int, stats *serverStats) {
 
 		if start == received {
 			start, received = 0, 0
-		} else if start > 0 {
-			// Move the partial message forward so the largest request still fits.
+		} else if len(buf)-received < wanted {
+			// The unfinished message is shorter than one largest message, so
+			// after the move the read and the rest of the message fit.
 			received = copy(buf[:], buf[start:received])
 			start = 0
 		}
-		// Honor the benchmark read limit and the buffer's remaining capacity.
-		wanted := min(recvSize, len(buf)-received)
 		count, err := conn.Read(buf[received : received+wanted])
 		stats.bytesIn.Add(uint64(count))
 		if err != nil {

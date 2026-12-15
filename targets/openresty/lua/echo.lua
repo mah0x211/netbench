@@ -1,10 +1,11 @@
--- Echo netbench messages on the downstream connection, one at a time: read
--- the 16-byte header, then the payload it announces, and send both back with
--- one call. receive() takes a message from what an earlier read left in the
--- socket's buffer before it reads again.
+-- Echo netbench messages on the downstream connection with the common echo
+-- loop of doc/targets.md: send each complete message in the buffer with one
+-- call, then read once, at most the read limit, only when no complete message
+-- is left. The cosocket waits inside receiveany and send.
 local byte = string.byte
+local sub = string.sub
 
-local MAGIC = { 0x4e, 0x45, 0x54, 0x42 } -- "NETB", big-endian 0x4e455442
+local HDR_LEN = 16
 local MAX_PAYLOAD = 65536
 
 local sock, err = ngx.req.socket()
@@ -12,35 +13,39 @@ if not sock then
     ngx.log(ngx.ERR, "netbench: no downstream socket: ", err)
     return
 end
+local RECV_SIZE = tonumber(ngx.var.netbench_recv_size)
 
-local response = { nil, nil }
-
+local buf = ''
+local pos = 1
 while true do
-    local header = sock:receive(16)
-    if not header then
-        return
-    end
-    local m1, m2, m3, m4, l1, l2, l3, l4 = byte(header, 1, 8)
-    if m1 ~= MAGIC[1] or m2 ~= MAGIC[2] or m3 ~= MAGIC[3] or
-        m4 ~= MAGIC[4] then
-        return
-    end
-    local len = ((l1 * 256 + l2) * 256 + l3) * 256 + l4
-    if len > MAX_PAYLOAD then
-        return
-    end
-
-    local payload = ""
-    if len > 0 then
-        payload = sock:receive(len)
-        if not payload then
+    local avail = #buf - pos + 1
+    local size
+    if avail >= HDR_LEN then
+        local m1, m2, m3, m4, l1, l2, l3, l4 = byte(buf, pos, pos + 7)
+        if m1 ~= 0x4e or m2 ~= 0x45 or m3 ~= 0x54 or m4 ~= 0x42 then
             return
         end
+        local len = ((l1 * 256 + l2) * 256 + l3) * 256 + l4
+        if len > MAX_PAYLOAD then
+            return
+        end
+        size = HDR_LEN + len
     end
-
-    response[1] = header
-    response[2] = payload
-    if not sock:send(response) then
-        return
+    if size and avail >= size then
+        local n = sock:send(sub(buf, pos, pos + size - 1))
+        if n ~= size then
+            return
+        end
+        pos = pos + size
+    else
+        local s = sock:receiveany(RECV_SIZE)
+        if not s then
+            return
+        elseif pos > #buf then
+            buf = s
+        else
+            buf = sub(buf, pos) .. s
+        end
+        pos = 1
     end
 end

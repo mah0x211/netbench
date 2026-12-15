@@ -19,6 +19,8 @@ stream {
     server {
         listen @LISTEN@@REUSEPORT@;
         tcp_nodelay on;
+        # The read limit for echo.lua.
+        set $netbench_recv_size @RECV_SIZE@;
         content_by_lua_file "@LUA_DIR@/echo.lua";
     }
 }
