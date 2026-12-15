@@ -133,14 +133,19 @@ function worker() {
   function serve(accepted) {
     // net.Server reads accepted sockets into 64 KiB buffers and takes no
     // onread option. Take the handle before the socket starts reading and
-    // wrap it the way net.Server does, with a buffer of recvSize as the most
-    // one read may fill.
+    // wrap it the way net.Server does, reading straight into pending with at
+    // most wanted bytes a read.
     const handle = accepted._handle;
     accepted._handle = null;
     stats.connections++;
 
-    // Bytes read but not yet handled: a partial message and one read.
-    const pending = Buffer.allocUnsafe(MAX_MESSAGE + recvSize);
+    // Bytes read but not yet handled. There is room for an unfinished message
+    // and one more read after it, so that the unfinished message is moved to
+    // the front only when the space after it is too small for a read, not
+    // before every read. A read takes at most recvSize bytes, and never more
+    // than one largest message.
+    const wanted = Math.min(recvSize, MAX_MESSAGE);
+    const pending = Buffer.allocUnsafe(2 * MAX_MESSAGE);
     let start = 0;
     let end = 0;
     // writing: a response is still queued; stalled: reading was stopped.
@@ -179,6 +184,9 @@ function worker() {
           if (err || socket.destroyed) return;
           if (handle_messages() && stalled) {
             stalled = false;
+            // The next read's buffer was taken when reading stopped, and the
+            // bytes not yet handled may have moved since: point it after them.
+            socket._handle.useUserBuffer(pending.subarray(end, end + wanted));
             socket.resume();
           }
         });
@@ -192,7 +200,9 @@ function worker() {
       }
       if (start === end) {
         start = end = 0;
-      } else if (start > 0 && end + recvSize > pending.length) {
+      } else if (pending.length - end < wanted) {
+        // The unfinished message is shorter than one largest message, so
+        // after the move the read and the rest of the message fit.
         pending.copy(pending, 0, start, end);
         end -= start;
         start = 0;
@@ -205,11 +215,12 @@ function worker() {
       readable: true,
       writable: true,
       onread: {
-        buffer: Buffer.allocUnsafe(recvSize),
+        // Each read goes straight into pending, after the bytes not yet
+        // handled; handle_messages leaves room for it.
+        buffer: () => pending.subarray(end, end + wanted),
         // Returning false pauses reading until the response is written.
-        callback(nread, buf) {
+        callback(nread) {
           stats.bytes_in += nread;
-          buf.copy(pending, end, 0, nread);
           end += nread;
           if (writing || !handle_messages()) {
             stalled = true;

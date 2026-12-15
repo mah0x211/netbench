@@ -18,8 +18,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Large enough for the largest message, so one message never wraps. */
-#define BUFFER_CAPACITY ((size_t)NBP_HDR_LEN + (size_t)NBP_MAX_PAYLOAD)
+#define MAX_MESSAGE ((size_t)NBP_HDR_LEN + (size_t)NBP_MAX_PAYLOAD)
+/*
+ * Room for an unfinished message and one more read after it, so that the
+ * unfinished message is moved to the front only when the space after it is
+ * too small for a read, not before every read.
+ */
+#define BUFFER_CAPACITY (2 * MAX_MESSAGE)
 #define DEFAULT_RECV_SIZE 16384
 #define MAX_RECV_SIZE (1L << 30)
 #define EVENT_CAPACITY 256
@@ -42,14 +47,12 @@ struct connection {
     bool closed;
     /*
      * Whether a read or a write may make progress. They are set when the
-     * loop reports the direction ready and cleared when the direction is
-     * exhausted, so with edge-triggered notification they carry readiness
-     * from one report to the next.
+     * loop reports the direction ready and cleared when a call fails with
+     * EAGAIN, so with edge-triggered notification they carry readiness from
+     * one report to the next.
      */
     bool readable;
     bool writable;
-    /* The peer closed or an error is pending: read until EOF or EAGAIN. */
-    bool hung_up;
     connection_t *previous;
     connection_t *next;
     connection_t *dead_next;
@@ -109,13 +112,10 @@ static char wake_tag;
 /*
  * Connections are registered once for both directions, edge-triggered, when
  * the backend supports it, as event-driven servers usually do; otherwise
- * (poll) the registration follows what the connection waits for. With
- * epoll a short read or write on a stream socket shows that the direction
- * is exhausted; kqueue gives no such guarantee, so there the direction is
- * used until it fails with EAGAIN.
+ * (poll) the registration follows what the connection waits for. Either
+ * way a direction is used until a call fails with EAGAIN.
  */
 static bool edge_triggered;
-static bool short_io_exhausts;
 
 static void
 handle_signal(int signum)
@@ -378,25 +378,26 @@ write_response(connection_t *connection, stats_t *stats)
     }
 }
 
-/* Read at most recv_size bytes with one read call. */
+/*
+ * Read at most recv_size bytes, and never more than one largest message, with
+ * one read call.
+ */
 static io_result_t
 read_more(connection_t *connection, size_t recv_size, stats_t *stats)
 {
-    size_t wanted;
+    size_t wanted = recv_size < MAX_MESSAGE ? recv_size : MAX_MESSAGE;
 
     if (connection->start == connection->received) {
         connection->start = 0;
         connection->received = 0;
-    } else if (connection->start > 0) {
-        /* Move the partial message to the front so the whole of it fits. */
+    } else if (BUFFER_CAPACITY - connection->received < wanted) {
+        /* Move the unfinished message to the front to make room for the
+         * read; it is shorter than one largest message, so the read and the
+         * rest of the message then fit. */
         memmove(connection->buffer, connection->buffer + connection->start,
                 connection->received - connection->start);
         connection->received -= connection->start;
         connection->start = 0;
-    }
-    wanted = BUFFER_CAPACITY - connection->received;
-    if (wanted > recv_size) {
-        wanted = recv_size;
     }
 
     for (;;) {
@@ -406,7 +407,7 @@ read_more(connection_t *connection, size_t recv_size, stats_t *stats)
         if (count > 0) {
             stats->bytes_in += (uint64_t)count;
             connection->received += (size_t)count;
-            return (size_t)count < wanted ? IO_SHORT : IO_DONE;
+            return IO_DONE;
         }
         if (count < 0 && errno == EINTR && !stopping()) {
             continue;
@@ -431,10 +432,9 @@ service_connection(ev_t *ev, connection_t *connection, unsigned events,
     unsigned interest;
 
     if (edge_triggered) {
-        /* Readiness persists until a call shows the direction exhausted. */
-        connection->readable |= (events & EV_READ) != 0;
+        /* Readiness persists until a call fails with EAGAIN. */
+        connection->readable |= (events & (EV_READ | EV_HUP)) != 0;
         connection->writable |= (events & EV_WRITE) != 0;
-        connection->hung_up |= (events & EV_HUP) != 0;
     } else {
         /* Write interest is registered only while a write is blocked, so a
          * report for anything else leaves the connection writable. */
@@ -453,8 +453,9 @@ service_connection(ev_t *ev, connection_t *connection, unsigned events,
             if (result == IO_CLOSE) {
                 return false;
             }
-            if (result == IO_WAIT ||
-                (result == IO_SHORT && short_io_exhausts)) {
+            /* Wait only when the write fails with EAGAIN: after a short
+             * write the socket may have room again by the next call. */
+            if (result == IO_WAIT) {
                 connection->writable = false;
                 break;
             }
@@ -484,12 +485,10 @@ service_connection(ev_t *ev, connection_t *connection, unsigned events,
             if (result == IO_CLOSE) {
                 return false;
             }
-            /* Stopping at a short read saves a read call that would only
-             * fail with EAGAIN, unless the close of the peer is still to be
-             * read: it is reported once, maybe with the last data. */
-            if (result == IO_WAIT ||
-                (result == IO_SHORT && short_io_exhausts &&
-                 !connection->hung_up)) {
+            /* Wait only when the read fails with EAGAIN: data may have
+             * arrived while the earlier bytes were being handled, and
+             * reading it now saves a wait for the next report. */
+            if (result == IO_WAIT) {
                 connection->readable = false;
             }
         }
@@ -874,9 +873,6 @@ main(void)
     }
 
     edge_triggered = ev_edge_supported() != 0;
-    /* Level-triggered loops report a direction again while it stays ready,
-     * so stopping early there costs nothing. */
-    short_io_exhausts = !edge_triggered || strcmp(ev_backend(), "epoll") == 0;
 
     workers = calloc((size_t)worker_count, sizeof(*workers));
     if (workers == NULL) {

@@ -101,9 +101,29 @@ A call here is a call to the socket API the target uses, such as `write` in C
 or `Conn.Write` in Go. A runtime may retry inside such a call; that is still
 one call.
 
-When to stop reading and wait for the next readiness event, for example after
-a short read or only after `EAGAIN`, is up to the target: that is part of what
-is measured.
+The target's own code waits for the next readiness event only after a read
+or a write fails with `EAGAIN`, not after a short read or write: data may have
+arrived while the earlier bytes were handled. What a runtime does inside one
+call of its socket API is part of what is measured.
+
+Every target runs the same echo loop on each connection, so that what differs
+between targets is the runtime and its network library, not the application:
+
+```
+buffer: the bytes read but not yet handled
+loop:
+    while the buffer holds a complete message:
+        send the message with one call
+        move past it
+    read once, at most NETBENCH_RECV_SIZE bytes, after the bytes left
+    close the connection at end of file or on an error
+```
+
+The buffer has room for an unfinished message and one read after it, and the
+unfinished message is moved to the front only when the space after it is too
+small for the next read. Where strings cannot be changed in place, as in Lua,
+the rest and the new bytes are joined instead. Where the runtime reports reads
+through callbacks or an event loop, as in C and Node, the same steps run there.
 
 ## Fairness rules
 
