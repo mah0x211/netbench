@@ -1,0 +1,24 @@
+# OpenResty stream server for netbench. run.sh fills in the @NAME@ fields
+# from the target's environment and writes the result under build/.
+daemon off;
+master_process on;
+worker_processes @WORKERS@;
+error_log stderr warn;
+pid "@RUN_DIR@/nginx.pid";
+
+events {
+    worker_connections 4096;
+}
+
+stream {
+    lua_package_path "@LUA_DIR@/?.lua;;";
+    # Each read asks for at most this many bytes: NETBENCH_RECV_SIZE, or one
+    # largest message if that is smaller.
+    lua_socket_buffer_size @RECV_SIZE@;
+
+    server {
+        listen @LISTEN@@REUSEPORT@;
+        tcp_nodelay on;
+        content_by_lua_file "@LUA_DIR@/echo.lua";
+    }
+}
