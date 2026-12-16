@@ -109,23 +109,31 @@ many bytes each read, so the report shows how unevenly a target spreads its
 load. Worker scaling is measured on Linux; macOS gives no CPU pinning or
 server CPU time.
 
-Each measurement starts a fresh server, and one run per measurement is
-enough. On the benchmark VM the throughput of a fresh server differed between
-starts by about 0.2 %, while within one run the host moved between states
-lasting seconds to minutes that changed the throughput of the reference server
-by about 3 %, from outside the server process. So `nbgen` treats the throughput
-of each 0.5 s interval (`--interval`) as one sample, and ends the measurement
-once at least 15 intervals (`--samples`) give a mean whose 95 % confidence
-interval (`--confidence`) is narrower than 5 % of the mean (`--rciw`). It ends
-at the next interval boundary, so that the server's CPU time covers exactly
-the measured window. Intervals rather than messages are the samples because
-consecutive messages share the state of the host and are not independent.
-Fifteen samples keep the chance of underestimating the spread by a factor of
-1.5 or more, and so of stopping too early, below 5 %; interval throughput
-varied by at most 3.9 % on the VM, for which about 10 samples reach the 5 %
-width. A run whose interval is still wider after 31 s (`--max-duration`),
-enough for intervals that vary by 10 %, ends anyway and is marked as not
-converged. A measurement thus takes about 10 s with its warmup.
+Each measurement starts a fresh server and runs once. On the benchmark VM the
+host moves between states lasting seconds to minutes that change the throughput
+of the reference server by about 3 %, from outside the server process. So
+`nbgen` treats the throughput of each 0.5 s interval (`--interval`) as one
+sample, and ends the measurement once at least 15 intervals (`--samples`) give
+a mean whose 95 % confidence interval (`--confidence`) is narrower than 5 % of
+the mean (`--rciw`). It ends at the next interval boundary, so that the
+server's CPU time covers exactly the measured window. Intervals rather than
+messages are the samples because consecutive messages share the state of the
+host and are not independent. Fifteen samples keep the chance of
+underestimating the spread by a factor of 1.5 or more, and so of stopping too
+early, below 5 %; interval throughput varied by at most 3.9 % on the VM, for
+which about 10 samples reach the 5 % width. A run whose interval is still wider
+after 31 s (`--max-duration`), enough for intervals that vary by 10 %, ends
+anyway and is marked as not converged. A measurement thus takes about 10 s with
+its warmup.
+
+A run's confidence interval describes that run only. The states of the host
+outlast a run, so runs taken one after another differed by 0.5 to 3 % in the
+server's CPU time per message (0.1 to 0.6 µs at 13 to 19 µs per message) and by
+0.7 to 2 % in throughput, 4 to 20 times the half-width of their own intervals,
+and runs hours apart by up to 3 %. One run of each version, measured one after
+the other, thus tells apart differences of about 0.5 µs per message (4 %) or
+more, unless the runs of a version fall into separate levels. Smaller
+differences are not what this benchmark is for.
 
 The report gives the throughput with half the width of its run's confidence
 interval, the server's CPU time per message, and round-trip latencies as the
@@ -136,12 +144,9 @@ compare targets by; p99 appears only among the diagnostics. The share of
 outliers depends on the shape of each target's distribution: where the middle
 half of the round trips lies within a microsecond, an ordinary second mode
 already falls outside the fences. It compares runs of the same target, where a
-higher share marks a state of the host, not one target with another. With
-`--repeat` above 1, the order of measurements is shuffled in every repetition
-so that drift over time does not favour one target, and the report gives the
-mean over runs with the half-width of its 95 % confidence interval, marking
-rows wider than ±2.5 % (`report --ci-target`). Rows with a run that reached the
-time limit are marked as well.
+higher share marks a state of the host, not one target with another. The
+order of measurements is shuffled so that drift over time does not favour one
+target. Runs that reached the time limit are marked.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, a process the server started outlives it, or a server that

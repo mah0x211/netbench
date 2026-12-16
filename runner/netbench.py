@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import conformance  # noqa: E402
 
 NBGEN = os.path.join(ROOT, 'build', 'generator', 'nbgen')
-SCHEMA = 4
+SCHEMA = 5
 READY_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 GEN_SATURATION = 0.90
@@ -538,7 +538,7 @@ def robust_latency(histogram):
 
 
 def run_cell(cell, args, outdir, index):
-    target, variant, role, mode, size, conns, workers, rep = cell
+    target, variant, role, mode, size, conns, workers = cell
     host = args.host
     port = free_port(host)
     env = dict(os.environ, NETBENCH_HOST=host, NETBENCH_PORT=str(port),
@@ -546,7 +546,7 @@ def run_cell(cell, args, outdir, index):
                NETBENCH_WORKERS=str(workers))
     run_sh = os.path.join(ROOT, 'targets', target, 'run.sh')
     record = {
-        'type': 'cell', 'schema': SCHEMA, 'index': index, 'repeat': rep,
+        'type': 'cell', 'schema': SCHEMA, 'index': index,
         'target': target, 'variant': variant, 'role': role, 'mode': mode,
         'size': size, 'conns': conns, 'workers': workers,
         'recv_size': args.recv_size,
@@ -761,57 +761,27 @@ def cmd_run(args):
             t: read_first(os.path.join(ROOT, 'targets', t, 'deps', '.revision'))
             for t in {v[0] for v in variants}}
         runs.write(json.dumps(env) + '\n')
-        index = 0
-        for rep in range(args.repeat):
-            order = list(cells)
-            rng.shuffle(order)
-            for cell in order:
-                index += 1
-                print('[%d/%d] rep %d %s:%s %s size=%d conns=%d workers=%d'
-                      % (index, len(cells) * args.repeat, rep + 1, *cell[:2],
-                         *cell[3:]), flush=True)
-                record = run_cell(cell + (rep,), args, outdir, index)
-                runs.write(json.dumps(record) + '\n')
-                runs.flush()
-                # Every later measurement would share the CPU with it.
-                if 'server_not_killed' in record['invalid_reasons']:
-                    raise SystemExit('netbench: could not kill every process '
-                                     'of %s:%s; stopping' % cell[:2])
-                if not record['valid']:
-                    print('    invalid: %s' % ','.join(
-                        record['invalid_reasons']), flush=True)
+        # Shuffled so that drift over time does not favour one target.
+        order = list(cells)
+        rng.shuffle(order)
+        for index, cell in enumerate(order, 1):
+            print('[%d/%d] %s:%s %s size=%d conns=%d workers=%d'
+                  % (index, len(order), *cell[:2], *cell[3:]), flush=True)
+            record = run_cell(cell, args, outdir, index)
+            runs.write(json.dumps(record) + '\n')
+            runs.flush()
+            # Every later measurement would share the CPU with it.
+            if 'server_not_killed' in record['invalid_reasons']:
+                raise SystemExit('netbench: could not kill every process '
+                                 'of %s:%s; stopping' % cell[:2])
+            if not record['valid']:
+                print('    invalid: %s' % ','.join(
+                    record['invalid_reasons']), flush=True)
     print(outdir)
     return 0
 
 
 # ----------------------------------------------------------------- report
-
-# Two-sided 95 % quantiles of Student's t for 1..30 degrees of freedom.
-T975 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262,
-        2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101,
-        2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052,
-        2.048, 2.045, 2.042)
-
-
-def t975(df):
-    if df <= len(T975):
-        return T975[df - 1]
-    # Cornish-Fisher expansion around the normal quantile.
-    z = 1.959964
-    return z + (z ** 3 + z) / (4 * df) + \
-        (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
-
-
-def mean_ci(values):
-    """Mean and the half-width of its 95 % t interval relative to the mean,
-    in percent (None with fewer than two values or a zero mean)."""
-    mean = statistics.fmean(values)
-    if len(values) < 2 or mean == 0:
-        return mean, None
-    half = t975(len(values) - 1) * statistics.stdev(values) / \
-        len(values) ** 0.5
-    return mean, 100 * half / abs(mean)
-
 
 def fmt(value, digits=1):
     return '-' if value is None else ('%.*f' % (digits, value))
@@ -875,6 +845,13 @@ def cmd_report(args):
         key = (r['target'], r['variant'], r['mode'], r['size'], r['conns'],
                r.get('workers', 1))
         groups.setdefault(key, []).append(r)
+    # Each run is a row. Results before schema 5 may hold several runs of a
+    # cell (--repeat); those rows are numbered in the order they ran.
+    rows = []
+    for key in sorted(groups):
+        runs = sorted(groups[key], key=lambda r: r['index'])
+        for n, r in enumerate(runs, 1):
+            rows.append((key, ' #%d' % n if len(runs) > 1 else '', r))
 
     baselines = {}
     for key, runs in groups.items():
@@ -930,21 +907,19 @@ def cmd_report(args):
                 run_args.get('max_duration'), run_args.get('interval'))
     else:
         window = 'duration %ss' % run_args.get('duration')
-    print('- repetitions: %s, warmup %ss, %s, read size %s, '
+    print('- warmup %ss, %s, read size %s, '
           'up to %s generator threads, one per connection at most, '
           '%s, seed %s\n'
-          % (run_args.get('repeat'), run_args.get('warmup'), window,
+          % (run_args.get('warmup'), window,
              run_args.get('recv_size'), run_args.get('gen_threads') or 1,
              'blocking' if run_args.get('no_busy_poll', True) else 'busy polling',
              env.get('seed')))
-    print('Each value is the mean over the valid runs of a row, each run on a '
-          'fresh server. With one run, msgs/s carries half the width of the '
-          'run\'s own confidence interval for the mean interval throughput, '
-          'as a percentage of the mean; with several runs, msgs/s and server '
-          'us/msg carry the half-width of the 95 %% interval across runs. '
-          '"!" marks a row with a run that reached the time limit before its '
-          'interval was narrow enough, or an interval across runs wider than '
-          '\u00b1%g %%. server us/msg is the server\'s CPU time per message '
+    print('Each row is one run on a fresh server. msgs/s carries half the '
+          'width of the run\'s own confidence interval for the mean interval '
+          'throughput, as a percentage of the mean; it describes that run '
+          'only, since runs differ by more than that. "!" marks a run that '
+          'reached the time limit before its interval was narrow enough. '
+          'server us/msg is the server\'s CPU time per message '
           'in the measurement window, and user %% its share of user time. rr '
           'latencies are closed-loop round trips. outliers %% is the share '
           'beyond Tukey\'s fences (1.5 interquartile ranges outside the '
@@ -956,53 +931,43 @@ def cmd_report(args):
           'is msgs/s divided by the worker count times msgs/s of the same '
           'row with one worker. imbalance is, for targets that report '
           'per-worker statistics, the most bytes one worker read over the '
-          'fewest.\n' % args.ci_target)
+          'fewest.\n')
     print('| target | mode | size | conns | workers | valid | msgs/s '
           '| server us/msg | user % | mean us | median us | outliers % '
           '| trimmed mean us | trimmed median us '
           '| scaling efficiency | imbalance |')
     print('|---|---|' + '---:|' * 14)
     diagnostics = []
-    for key in sorted(groups):
-        runs = groups[key]
-        ok = [r for r in runs if r['valid']]
+    for key, label, run in rows:
+        ok = [run] if run['valid'] else []
         target, variant, mode, size, conns, workers = key
-        wide = []
+        variant += label
 
-        def col(get, digits=1, check=False, own=None):
-            vals = [v for v in (get(r) for r in ok) if v is not None]
-            if not vals:
+        def col(get, digits=1, own=None):
+            value = get(run) if ok else None
+            if value is None:
                 return '-'
-            mean, half = mean_ci(vals)
-            # One run has no interval across runs; it may carry its own.
-            if len(vals) == 1:
-                half = own(ok[0]) if own is not None else None
-            elif check and (half is None or half > args.ci_target):
-                wide.append(True)
+            half = own(run) if own is not None else None
             if half is None:
-                return fmt(mean, digits)
-            return '%s \u00b1%s%%' % (fmt(mean, digits), fmt(half, 1))
+                return fmt(value, digits)
+            return '%s \u00b1%s%%' % (fmt(value, digits), fmt(half, 1))
 
-        if any(not_converged(r) for r in ok):
-            wide.append(True)
-        bound = any(r.get('generator_bound') for r in ok)
-        cols = (col(lambda r: r['summary']['msgs_per_s'], 0, check=True,
+        wide = ok and not_converged(run)
+        bound = ok and run.get('generator_bound')
+        cols = (col(lambda r: r['summary']['msgs_per_s'], 0,
                     own=run_rciw_half),
-                col(server_us_per_message, 3, check=True),
+                col(server_us_per_message, 3),
                 col(server_user_share, 0),
                 col(lambda r: robust_us(r, 'mean_ns')),
                 col(lambda r: robust_us(r, 'median_ns')),
                 col(outlier_percent, 2),
                 col(lambda r: robust_us(r, 'trimmed_mean_ns')),
                 col(lambda r: robust_us(r, 'trimmed_median_ns')))
-        stops = sorted({(r['summary'].get('stop') or {}).get('reason', '-')
-                        for r in ok})
-        intervals = [(r['summary'].get('stop') or {}).get('intervals')
-                     for r in ok]
+        stop = run['summary'].get('stop') or {}
+        intervals = stop.get('intervals') if ok else None
         diagnostics.append((target, variant, mode, size, conns, workers,
-                            ','.join(stops) or '-',
-                            fmt(statistics.fmean(intervals), 0)
-                            if ok and None not in intervals else '-',
+                            stop.get('reason', '-') if ok else '-',
+                            fmt(intervals, 0),
                             col(lambda r: latency_us(r, 'p99')),
                             col(lambda r: 100 * r['generator_utilization'],
                                 0)))
@@ -1011,17 +976,15 @@ def cmd_report(args):
         if ok and workers == 1:
             efficiency = '1.00'
         elif ok and baseline:
-            throughput = statistics.fmean(r['summary']['msgs_per_s']
-                                          for r in ok)
-            efficiency = fmt(throughput / (workers * baseline), 2)
-        ratios = [worker_imbalance(r['server_workers']) for r in ok
-                  if 'server_workers' in r]
-        imbalance = fmt(statistics.fmean(ratios), 2) if ratios else ''
-        print('| %s:%s%s%s | %s | %d | %d | %d | %d/%d | %s | %s | %s | %s '
+            efficiency = fmt(run['summary']['msgs_per_s']
+                             / (workers * baseline), 2)
+        imbalance = (fmt(worker_imbalance(run['server_workers']), 2)
+                     if ok and 'server_workers' in run else '')
+        print('| %s:%s%s%s | %s | %d | %d | %d | %s | %s | %s | %s | %s '
               '| %s | %s | %s | %s | %s | %s |'
               % (target, variant, ' (gen-bound)' if bound else '',
                  ' !' if wide else '', mode, size, conns, workers,
-                 len(ok), len(runs), *cols, efficiency, imbalance))
+                 'yes' if ok else 'no', *cols, efficiency, imbalance))
     print('\nDiagnostics. stop is why measurement ended: rciw when the '
           'interval became narrow enough, max_duration when the time limit '
           'came first, fixed without adaptive stopping. p99 follows the state '
@@ -1105,9 +1068,6 @@ def main(argv=None):
                      help='rr connection counts (stream always uses 1)')
     run.add_argument('--workers', type=positive_int_list, default=[1],
                      help='comma-separated server worker counts (default: 1)')
-    run.add_argument('--repeat', type=positive_int, default=1,
-                     help='runs per cell (default 1: a run ends once its own '
-                          'interval throughputs are precise enough)')
     run.add_argument('--warmup', type=float, default=2)
     # The README explains how these defaults follow from the variation of
     # interval throughput on the benchmark VM.
@@ -1151,9 +1111,6 @@ def main(argv=None):
 
     rep = sub.add_parser('report', help='summarise a results directory')
     rep.add_argument('dir')
-    rep.add_argument('--ci-target', type=float, default=2.5,
-                     help='mark rows whose throughput or server-cost interval '
-                          'is wider than this many percent of the mean')
 
     args = ap.parse_args(argv)
     if args.command == 'list':
