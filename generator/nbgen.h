@@ -17,6 +17,8 @@
 #define NBGEN_MAX_THREADS 256
 #define NBGEN_RECV_CAPACITY (256U * 1024U)
 #define NBGEN_CPU_FILE_MAX 4096
+/* Responses still outstanding at the end of measurement get this long. */
+#define NBGEN_DRAIN_NS UINT64_C(5000000000)
 
 typedef enum {
     MODE_RR,
@@ -38,6 +40,12 @@ typedef enum {
 } run_phase_t;
 
 typedef enum {
+    STOP_FIXED,        /* Adaptive stopping was off: the window is --duration. */
+    STOP_RCIW,         /* The confidence interval became narrow enough. */
+    STOP_MAX_DURATION  /* It did not, and --duration ended the window. */
+} stop_reason_t;
+
+typedef enum {
     ERROR_CONNECT,
     ERROR_IO,
     ERROR_PROTOCOL,
@@ -56,6 +64,12 @@ typedef struct {
     double duration_s;
     double interval_s;
     double timeout_s;
+    /* With rciw > 0, measurement ends at the first interval boundary after
+     * at least `samples` intervals give a mean interval throughput whose
+     * confidence interval, relative to the mean, is narrower than rciw. */
+    double rciw;
+    double confidence;
+    uint64_t samples;
     validate_mode_t validate;
     bool busy_poll;
     const char *label;
@@ -142,12 +156,15 @@ typedef struct run {
     uint32_t workers_ready;
     uint64_t warmup_start_ns;
     uint64_t measurement_start_ns;
-    uint64_t measurement_end_ns;
-    uint64_t drain_deadline_ns;
+    /* Fixed before the workers start measuring. With adaptive stopping the
+     * coordinator moves it earlier while they measure. */
+    _Atomic uint64_t measurement_end_ns;
     uint64_t duration_ns;
     uint64_t interval_ns;
     uint64_t interval_count;
     uint64_t timeout_ns;
+    /* Written by the coordinator, read after the workers have joined. */
+    stop_reason_t stop_reason;
 
     struct rusage cpu_start;
     struct rusage cpu_end;
@@ -179,6 +196,9 @@ typedef struct worker {
     interval_t *intervals;
     interval_t *current_interval;
     uint64_t interval_end_ns;
+    /* Intervals this worker will no longer count into. Stored with release
+     * after their counts, so the coordinator can read those mid-run. */
+    _Atomic uint64_t closed_intervals;
     uint64_t eagain_writes;
     uint64_t cpu_start_ns;
     uint64_t cpu_end_ns;
@@ -196,6 +216,21 @@ static inline bool
 run_failed(const run_t *run)
 {
     return atomic_load_explicit(&run->fatal, memory_order_relaxed);
+}
+
+/* The end is a deadline, not a publication of other data: relaxed is enough. */
+static inline uint64_t
+run_measurement_end(const run_t *run)
+{
+    return atomic_load_explicit(&run->measurement_end_ns, memory_order_relaxed);
+}
+
+static inline uint64_t
+run_drain_deadline(const run_t *run)
+{
+    uint64_t end = run_measurement_end(run);
+
+    return UINT64_MAX - end < NBGEN_DRAIN_NS ? UINT64_MAX : end + NBGEN_DRAIN_NS;
 }
 
 uint64_t monotonic_ns(void);

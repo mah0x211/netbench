@@ -21,7 +21,7 @@ worker_response_completed(worker_t *worker, connection_t *connection,
     worker->last_progress_ns = completed_ns;
     worker->run_totals.bytes_in += run->message_size;
     if (request->preflight || completed_ns < run->measurement_start_ns ||
-        completed_ns >= run->measurement_end_ns) {
+        completed_ns >= run_measurement_end(run)) {
         return;
     }
 
@@ -200,7 +200,7 @@ cross_measurement_boundary(worker_t *worker, run_phase_t phase)
     run_t *run = worker->run;
     bool start = phase == PHASE_MEASURE;
     uint64_t deadline_ns = start ? run->measurement_start_ns :
-        run->measurement_end_ns;
+        run_measurement_end(run);
     uint64_t *thread_cpu = start ? &worker->cpu_start_ns : &worker->cpu_end_ns;
     uint64_t crossed_ns = monotonic_ns();
     uint64_t lag_ns;
@@ -243,6 +243,27 @@ cross_measurement_boundary(worker_t *worker, run_phase_t phase)
     }
 }
 
+/*
+ * Completions are timestamped after now_ns was taken, so none can still count
+ * into an interval that ended by now_ns. Publishing that lets the coordinator
+ * read those intervals while this worker goes on measuring.
+ */
+static void
+publish_closed_intervals(worker_t *worker, uint64_t now_ns)
+{
+    const run_t *run = worker->run;
+    uint64_t closed = run->interval_count;
+
+    if (worker->phase == PHASE_MEASURE) {
+        closed = (now_ns - run->measurement_start_ns) / run->interval_ns;
+    }
+    if (closed > atomic_load_explicit(&worker->closed_intervals,
+                                      memory_order_relaxed)) {
+        atomic_store_explicit(&worker->closed_intervals, closed,
+                              memory_order_release);
+    }
+}
+
 static void
 advance_phase(worker_t *worker, uint64_t now_ns)
 {
@@ -263,8 +284,8 @@ advance_phase(worker_t *worker, uint64_t now_ns)
     if (worker->phase == PHASE_WARMUP && now_ns >= run->measurement_start_ns) {
         cross_measurement_boundary(worker, PHASE_MEASURE);
     }
-    if (worker->phase == PHASE_MEASURE && now_ns >= run->measurement_end_ns &&
-        !run_failed(run)) {
+    if (worker->phase == PHASE_MEASURE &&
+        now_ns >= run_measurement_end(run) && !run_failed(run)) {
         uint32_t i;
 
         cross_measurement_boundary(worker, PHASE_DRAIN);
@@ -272,10 +293,15 @@ advance_phase(worker_t *worker, uint64_t now_ns)
             connection_stop_issuing(&worker->connections[i]);
         }
     }
+    /* Only adaptive stopping reads the closed intervals. */
+    if (run->config.rciw > 0.0 &&
+        (worker->phase == PHASE_MEASURE || worker->phase == PHASE_DRAIN)) {
+        publish_closed_intervals(worker, now_ns);
+    }
     if (worker->phase == PHASE_DRAIN) {
         if (connections_drained(worker)) {
             worker->phase = PHASE_DONE;
-        } else if (now_ns >= run->drain_deadline_ns) {
+        } else if (now_ns >= run_drain_deadline(run)) {
             worker_fail(worker, ERROR_IO,
                         "outstanding responses did not drain within 5 seconds");
         }
@@ -302,13 +328,27 @@ wait_timeout_ms(const worker_t *worker, uint64_t now_ns)
             deadline = run->measurement_start_ns;
         }
         break;
-    case PHASE_MEASURE:
-        if (run->measurement_end_ns < deadline) {
-            deadline = run->measurement_end_ns;
+    case PHASE_MEASURE: {
+        uint64_t end = run_measurement_end(run);
+
+        if (end < deadline) {
+            deadline = end;
+        }
+        /* With adaptive stopping, wake at every interval boundary to publish
+         * the closed interval and to notice an end moved earlier. */
+        if (run->config.rciw > 0.0) {
+            uint64_t boundary = run->measurement_start_ns +
+                ((now_ns - run->measurement_start_ns) / run->interval_ns + 1) *
+                run->interval_ns;
+
+            if (boundary < deadline) {
+                deadline = boundary;
+            }
         }
         break;
+    }
     case PHASE_DRAIN:
-        deadline = run->drain_deadline_ns;
+        deadline = run_drain_deadline(run);
         break;
     case PHASE_CONNECT:
     case PHASE_PREFLIGHT:
@@ -452,8 +492,9 @@ worker_run(void *argument)
             /* A batch can straddle either edge of the measurement window. */
             uint64_t start_ns = work_start_ns > run->measurement_start_ns ?
                 work_start_ns : run->measurement_start_ns;
-            uint64_t end_ns = now_ns < run->measurement_end_ns ?
-                now_ns : run->measurement_end_ns;
+            uint64_t measurement_end_ns = run_measurement_end(run);
+            uint64_t end_ns = now_ns < measurement_end_ns ?
+                now_ns : measurement_end_ns;
 
             if (end_ns > start_ns) {
                 worker->busy_ns += end_ns - start_ns;

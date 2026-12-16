@@ -46,11 +46,44 @@ def run_nbgen(nbgen, port, extra):
     return proc.returncode, records, proc.stderr
 
 
+# Two-sided 95% Student-t quantiles for 1 to 30 degrees of freedom, from the
+# standard table, to check nbgen's confidence interval independently.
+T95 = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+       2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+       2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+
+
+def check_stop(summary, intervals, interval_ends, reason):
+    """The stop record must describe the reported intervals' throughput."""
+    stop = summary.get('stop') or {}
+    if stop.get('reason') != reason:
+        raise Failure('expected stop reason %s: %s' % (reason, stop))
+    if stop.get('intervals') != len(intervals):
+        raise Failure('stop intervals differ from interval records: %s' % stop)
+    starts = (0.0,) + interval_ends[:-1]
+    rates = [r['messages'] / (end - start)
+             for r, start, end in zip(intervals, starts, interval_ends)]
+    mean = sum(rates) / len(rates)
+    if not math.isclose(stop.get('mean_msgs_per_s', -1), mean, rel_tol=1e-6):
+        raise Failure('stop mean differs from the interval mean %g: %s'
+                      % (mean, stop))
+    n = len(rates)
+    if n < 2 or n > len(T95) + 1:
+        return
+    sd = math.sqrt(sum((x - mean) ** 2 for x in rates) / (n - 1))
+    rciw = 2 * T95[n - 2] * sd / math.sqrt(n) / mean
+    if stop.get('confidence') != 0.95 or not math.isclose(
+            stop.get('rciw', -1), rciw, rel_tol=1e-3, abs_tol=1e-9):
+        raise Failure('stop rciw differs from %g: %s' % (rciw, stop))
+
+
 def nonnegative_number(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def check_records(records, mode, threads, busy_poll, cpu_contents, interval_ends):
+def check_records(records, mode, threads, busy_poll, cpu_contents, interval_ends,
+                  reason='fixed'):
+    limit = records[0].get('args', {}).get('duration')
     kinds = [r.get('type') for r in records]
     if not kinds or kinds[0] != 'metadata' or kinds[-1] != 'summary':
         raise Failure('expected metadata first and summary last: %s' % kinds)
@@ -76,6 +109,13 @@ def check_records(records, mode, threads, busy_poll, cpu_contents, interval_ends
         elif record.get('cpu_file') != cpu_contents or not nonnegative_number(
                 record.get('read_s')):
             raise Failure('invalid CPU file sample: %s' % record)
+    if callable(interval_ends):
+        # An adaptive stop decides the number of intervals while running.
+        interval_ends = interval_ends((records[-1].get('stop') or {}).get(
+            'intervals', 0))
+        if not interval_ends or interval_ends[-1] >= limit:
+            raise Failure('adaptive run did not end before the %s s limit'
+                          % limit)
     duration_ns = records[2]['t_ns'] - records[1]['t_ns']
     if duration_ns != round(interval_ends[-1] * 1e9):
         raise Failure('phase timestamps do not match the measurement duration')
@@ -87,6 +127,9 @@ def check_records(records, mode, threads, busy_poll, cpu_contents, interval_ends
     summary = records[-1]
     if summary.get('messages', 0) <= 0:
         raise Failure('no messages counted: %s' % summary)
+    if not math.isclose(summary.get('duration_s', -1), interval_ends[-1]):
+        raise Failure('summary duration differs from the last interval end')
+    check_stop(summary, intervals, interval_ends, reason)
     cpu = summary.get('thread_cpu_s')
     if not isinstance(cpu, list) or len(cpu) != threads or not all(
             nonnegative_number(s) for s in cpu) or not any(cpu):
@@ -146,7 +189,7 @@ def check_records(records, mode, threads, busy_poll, cpu_contents, interval_ends
 
 
 def check_target_run(nbgen, target, variant, mode, threads, busy_poll, extra,
-                     cpu_sample=None, interval_ends=(0.25, 0.5)):
+                     cpu_sample=None, interval_ends=(0.25, 0.5), reason='fixed'):
     port = free_port('127.0.0.1')
     env = dict(os.environ, NETBENCH_HOST='127.0.0.1',
                NETBENCH_PORT=str(port), NETBENCH_STATS='1')
@@ -169,7 +212,7 @@ def check_target_run(nbgen, target, variant, mode, threads, busy_poll, extra,
             raise Failure('%s exited %d: %s %s'
                           % (mode, status, records[-1:], stderr))
         totals = check_records(records, mode, threads, busy_poll, cpu_contents,
-                               interval_ends)
+                               interval_ends, reason)
         server.send_signal(signal.SIGTERM)
         _, stderr = server.communicate(timeout=5)
         stats = parse_stats(stderr)
@@ -181,8 +224,9 @@ def check_target_run(nbgen, target, variant, mode, threads, busy_poll, extra,
         if diff:
             raise Failure('server counters differ from nbgen totals '
                           '(server, nbgen): %s' % diff)
-        print('ok   nbgen %s with %d worker(s), busy_poll=%s, '
-              'server counters equal totals' % (mode, threads, busy_poll))
+        print('ok   nbgen %s with %d worker(s), busy_poll=%s, stop=%s, '
+              'server counters equal totals'
+              % (mode, threads, busy_poll, reason))
     finally:
         if server.poll() is None:
             server.kill()
@@ -202,6 +246,25 @@ def check_against_target(nbgen, target, variant, cpu_sample):
     check_target_run(nbgen, target, variant, 'rr', 1, True,
                      ['--size', '64', '--duration', '0.9', '--interval', '0.3'],
                      interval_ends=(0.3, 0.6, 0.9))
+
+    # Intervals of a steady loopback run differ by far less than 50%, so the
+    # stop comes after the minimum of 3 samples plus at most a few more, and
+    # long before the 3 s limit. Rounding keeps the ends equal to the
+    # decimal multiples nbgen prints.
+    def tenths(count):
+        return tuple(round(0.1 * (i + 1), 9) for i in range(count))
+
+    for busy_poll in (True, False):
+        check_target_run(nbgen, target, variant, 'rr', 2, busy_poll,
+                         ['--size', '1000', '--conns', '4', '--threads', '2',
+                          '--duration', '3', '--interval', '0.1',
+                          '--rciw', '0.5', '--samples', '3'],
+                         interval_ends=tenths, reason='rciw')
+    # No real run reaches a width of 1e-9, so the limit ends it.
+    check_target_run(nbgen, target, variant, 'rr', 1, True,
+                     ['--size', '64', '--duration', '0.6', '--interval', '0.1',
+                      '--rciw', '0.000000001', '--samples', '2'],
+                     interval_ends=tenths(6), reason='max_duration')
 
 
 def check_faults(nbgen, temp):
@@ -256,7 +319,17 @@ def check_usage(nbgen):
                  # Two workers would preallocate 1026 interval histograms.
                  ['--mode', 'rr', '--port', '1', '--size', '64',
                   '--threads', '2', '--conns', '2', '--duration', '513',
-                  '--interval', '1']):
+                  '--interval', '1'],
+                 ['--mode', 'rr', '--port', '1', '--size', '64', '--rciw', '1'],
+                 ['--mode', 'rr', '--port', '1', '--size', '64', '--rciw', '-0.1'],
+                 # Only the levels with a quantile table are accepted.
+                 ['--mode', 'rr', '--port', '1', '--size', '64',
+                  '--confidence', '0.9'],
+                 # One sample has no variance.
+                 ['--mode', 'rr', '--port', '1', '--size', '64', '--samples', '1'],
+                 # More samples than the limit holds could never stop early.
+                 ['--mode', 'rr', '--port', '1', '--size', '64', '--rciw', '0.05',
+                  '--duration', '1', '--interval', '0.5', '--samples', '3']):
         proc = subprocess.run([nbgen] + args, capture_output=True, text=True)
         if proc.returncode != 2:
             raise Failure('arguments %s: expected exit 2, got %d'

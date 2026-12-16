@@ -1,6 +1,9 @@
 #include "nbgen.h"
 
+#include "stop.h"
+
 #include <inttypes.h>
+#include <math.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -122,11 +125,13 @@ report_metadata(run_t *run, int send_buffer, int receive_buffer)
     (void)fprintf(out,
                   ",\"size\":%u,\"conns\":%u,\"window\":%" PRIu64
                   ",\"warmup\":%.9g,\"duration\":%.9g,\"interval\":%.9g,"
-                  "\"timeout\":%.9g,\"validate\":",
+                  "\"rciw\":%.9g,\"confidence\":%.9g,\"samples\":%" PRIu64
+                  ",\"timeout\":%.9g,\"validate\":",
                   (unsigned)run->message_size, run->config.connections,
                   run->config.window, run->config.warmup_s,
                   run->config.duration_s, run->config.interval_s,
-                  run->config.timeout_s);
+                  run->config.rciw, run->config.confidence,
+                  run->config.samples, run->config.timeout_s);
     json_string(out, validate_name(run->config.validate));
     (void)fputs(",\"label\":", out);
     json_string(out, run->config.label);
@@ -282,11 +287,44 @@ report_connection_messages(const run_t *run)
     (void)fprintf(run->out, "{\"min\":%" PRIu64 ",\"max\":%" PRIu64 "}", min, max);
 }
 
+static const char *
+stop_reason_name(stop_reason_t reason)
+{
+    switch (reason) {
+    case STOP_FIXED:
+        return "fixed";
+    case STOP_RCIW:
+        return "rciw";
+    case STOP_MAX_DURATION:
+        return "max_duration";
+    }
+    return "unknown";
+}
+
+static void
+report_stop(const run_t *run, const stop_stats_t *stats)
+{
+    double rciw = stop_rciw(stats, run->config.confidence);
+
+    (void)fputs(",\"stop\":{\"reason\":", run->out);
+    json_string(run->out, stop_reason_name(run->stop_reason));
+    (void)fprintf(run->out, ",\"intervals\":%" PRIu64
+                  ",\"mean_msgs_per_s\":%.9g,\"confidence\":%.9g,\"rciw\":",
+                  stats->count, stats->mean, run->config.confidence);
+    if (isfinite(rciw)) {
+        (void)fprintf(run->out, "%.9g}", rciw);
+    } else {
+        (void)fputs("null}", run->out);
+    }
+}
+
 static void
 report_summary(run_t *run, const counters_t *total, const counters_t *run_totals,
-               const struct hdr_histogram *latency, uint64_t eagain_writes)
+               const struct hdr_histogram *latency, uint64_t eagain_writes,
+               const stop_stats_t *stats)
 {
-    double duration = run->config.duration_s;
+    double duration = (double)(run_measurement_end(run) -
+                               run->measurement_start_ns) / 1000000000.0;
     double user_s = timeval_difference(&run->cpu_end.ru_utime,
                                        &run->cpu_start.ru_utime);
     double system_s = timeval_difference(&run->cpu_end.ru_stime,
@@ -349,6 +387,7 @@ report_summary(run_t *run, const counters_t *total, const counters_t *run_totals
     report_thread_wait(run);
     (void)fputs(",\"connection_messages\":", out);
     report_connection_messages(run);
+    report_stop(run, stats);
     (void)fputs("}\n", out);
 }
 
@@ -368,7 +407,8 @@ report_results(run_t *run)
     counters_t total = {0};
     counters_t run_totals = {0};
     uint64_t eagain_writes = 0;
-    uint64_t duration_ns = run->measurement_end_ns - run->measurement_start_ns;
+    uint64_t duration_ns = run_measurement_end(run) - run->measurement_start_ns;
+    stop_stats_t stats = {0};
     uint64_t index = 0;
     uint64_t elapsed_ns = 0;
     uint32_t i;
@@ -415,15 +455,25 @@ report_results(run_t *run)
         }
         counts.bytes_in = counts.bytes_out = counts.messages * run->message_size;
         add_counts(&total, &counts);
-        elapsed_ns = add_ns(elapsed_ns, run->interval_ns);
-        report_interval(run->out, elapsed_ns < duration_ns ?
-                        (double)elapsed_ns / 1000000000.0 : run->config.duration_s,
+        {
+            /* A fixed window can end with a partial interval. */
+            uint64_t start_ns = elapsed_ns;
+
+            elapsed_ns = add_ns(elapsed_ns, run->interval_ns);
+            if (elapsed_ns > duration_ns) {
+                elapsed_ns = duration_ns;
+            }
+            stop_stats_add(&stats, (double)counts.messages /
+                           ((double)(elapsed_ns - start_ns) / 1000000000.0));
+        }
+        report_interval(run->out, (double)elapsed_ns / 1000000000.0,
                         &counts, interval_latency);
         index++;
     } while (elapsed_ns < duration_ns && !ferror(run->out));
 
     if (!ferror(run->out)) {
-        report_summary(run, &total, &run_totals, latency, eagain_writes);
+        report_summary(run, &total, &run_totals, latency, eagain_writes,
+                       &stats);
     }
     hdr_close(interval_latency);
     hdr_close(latency);
