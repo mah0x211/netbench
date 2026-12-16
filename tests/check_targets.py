@@ -27,7 +27,7 @@ SHELLS = {'sh', 'bash', 'dash', 'zsh', 'ash', 'ksh'}
 # The default read size, and one smaller than many messages and not a multiple
 # of the header size, so that messages span several reads.
 RECV_SIZES = (16384, 1000)
-STATS_KEYS = ('connections', 'messages', 'bytes_in', 'bytes_out')
+STATS_KEYS = ('connections', 'bytes_in', 'bytes_out')
 
 
 class Failure(Exception):
@@ -54,7 +54,7 @@ def check_stats(stats):
         if not isinstance(value, int) or value < 0:
             raise Failure('statistics field %r is not a non-negative integer'
                           % key)
-    if stats['messages'] == 0 or stats['connections'] == 0:
+    if stats['bytes_in'] == 0 or stats['connections'] == 0:
         raise Failure('statistics report no traffic: %s' % stats)
     if stats['bytes_out'] > stats['bytes_in']:
         raise Failure('statistics report more bytes out than in: %s' % stats)

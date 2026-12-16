@@ -54,23 +54,23 @@ test_decode_boundaries(void)
         0x4e, 0x45, 0x54, 0x41, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
-    static const uint8_t length_65537[NBP_HDR_LEN] = {
-        0x4e, 0x45, 0x54, 0x42, 0x00, 0x01, 0x00, 0x01,
+    static const uint8_t length_65521[NBP_HDR_LEN] = {
+        0x4e, 0x45, 0x54, 0x42, 0x00, 0x00, 0xff, 0xf1,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
-    static const uint8_t length_65536[NBP_HDR_LEN] = {
-        0x4e, 0x45, 0x54, 0x42, 0x00, 0x01, 0x00, 0x00,
+    static const uint8_t length_65520[NBP_HDR_LEN] = {
+        0x4e, 0x45, 0x54, 0x42, 0x00, 0x00, 0xff, 0xf0,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
     nbp_hdr_t decoded;
 
     CHECK(nbp_decode_hdr(bad_magic, &decoded) == NBP_EMAGIC,
           "reject bad magic");
-    CHECK(nbp_decode_hdr(length_65537, &decoded) == NBP_ELEN,
-          "reject payload length 65537");
-    CHECK(nbp_decode_hdr(length_65536, &decoded) == NBP_OK,
-          "accept payload length 65536");
-    CHECK(decoded.len == 65536u, "decode payload length 65536");
+    CHECK(nbp_decode_hdr(length_65521, &decoded) == NBP_ELEN,
+          "reject payload length 65521");
+    CHECK(nbp_decode_hdr(length_65520, &decoded) == NBP_OK,
+          "accept payload length 65520");
+    CHECK(decoded.len == 65520u, "decode payload length 65520");
 
     return 0;
 }

@@ -34,19 +34,19 @@ python3 runner/netbench.py report results/<timestamp>
 
 `netbench.py run` measures every combination of target variant, mode, message
 size, connection count and server worker count (`--workers`). Defaults: mode
-`rr`, sizes 64, 1024, 16384 and 65536 bytes, 1, 16 and 256 connections, one
-worker, 2 s warmup, 3 s measurement and 5 repetitions; add `--modes rr,stream`
-to include `stream`, which uses one connection. The generator starts at most
-one thread per connection and divides the connections among its threads. The
-requested thread count defaults to one per CPU in `--gen-cpu`, or one if no
-list is given. `--gen-threads` overrides that default. On Linux the generator
-pins each thread to its own CPU when the CPU list has at least as many CPUs as
-threads. With `taskset` available, the runner requires both CPU lists when
-using either, keeps the lists disjoint, limits `--gen-threads` to the number of
-CPUs in `--gen-cpu`, and allows no more workers than CPUs in `--server-cpu`.
-See `netbench.py run --help` for the options. Results go to
-`results/<timestamp>/runs.ndjson`, with the raw `nbgen` output of each
-measurement next to it.
+`rr`, message sizes 64, 1024, 16384 and 65536 bytes (header included), 1, 16
+and 256 connections, one worker, 2 s warmup, 3 s measurement and 5 repetitions;
+add `--modes rr,stream` to include `stream`, which uses one connection. The
+generator starts at most one thread per connection and divides the connections
+among its threads. The requested thread count defaults to one per CPU in
+`--gen-cpu`, or one if no list is given. `--gen-threads` overrides that
+default. On Linux the generator pins each thread to its own CPU when the CPU
+list has at least as many CPUs as threads. With `taskset` available, the runner
+requires both CPU lists when using either, keeps the lists disjoint, limits
+`--gen-threads` to the number of CPUs in `--gen-cpu`, and allows no more
+workers than CPUs in `--server-cpu`. See `netbench.py run --help` for the
+options. Results go to `results/<timestamp>/runs.ndjson`, with the raw `nbgen`
+output of each measurement next to it.
 
 ## What is measured
 
@@ -60,10 +60,11 @@ measurement next to it.
   flight. It shows what a single connection can carry and is a check on the
   generator's headroom.
 
-Targets behave like request/response application servers: they read at most
-16 KiB at a time (`--recv-size`), handle one message at a time and write each
-response with one write call. [doc/targets.md](doc/targets.md) gives the exact
-rules.
+Targets are plain echo servers: they read at most 16 KiB at a time
+(`--recv-size`) and write back every byte read before reading again, without
+interpreting it, so that what differs between them is the runtime and its
+network library. The generator finds the message boundaries in the replies.
+[doc/targets.md](doc/targets.md) gives the exact rules.
 
 Only responses completed inside the measurement window are counted, so rr
 latencies describe the responses that arrived in the window: a slow response
@@ -103,8 +104,8 @@ measurement with one worker. Each worker needs a server CPU of its own, and
 over loopback the generator needs roughly as many CPUs again to keep up, or
 the generator's limit is measured instead (the runner marks such runs). The
 reference server hands connections to its workers in turn and reports how
-many messages each handled, so the report shows how unevenly a target spreads
-its load. Worker scaling is measured on Linux; macOS gives no CPU pinning or
+many bytes each read, so the report shows how unevenly a target spreads its
+load. Worker scaling is measured on Linux; macOS gives no CPU pinning or
 server CPU time.
 
 Each measurement starts a fresh server, and the order of measurements is

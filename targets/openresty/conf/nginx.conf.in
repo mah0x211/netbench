@@ -12,8 +12,7 @@ events {
 
 stream {
     lua_package_path "@LUA_DIR@/?.lua;;";
-    # Each read asks for at most this many bytes: NETBENCH_RECV_SIZE, or one
-    # largest message if that is smaller.
+    # The buffer each read goes into, NETBENCH_RECV_SIZE bytes.
     lua_socket_buffer_size @RECV_SIZE@;
 
     server {

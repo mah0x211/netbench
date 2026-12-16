@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -15,25 +14,20 @@ import (
 )
 
 const (
-	messageMagic    = 0x4e455442
-	headerSize      = 16
-	maxPayloadSize  = 65536
 	defaultRecvSize = 16384
-	maxRecvSize     = 1 << 30
+	// One largest message, header included.
+	maxRecvSize = 65536
 )
 
 type serverStats struct {
 	connections atomic.Uint64
-	messages    atomic.Uint64
 	bytesIn     atomic.Uint64
 	bytesOut    atomic.Uint64
 }
 
 func (stats *serverStats) print() {
-	messages := stats.messages.Load()
-	bytesOut := stats.bytesOut.Load()
-	fmt.Fprintf(os.Stderr, `{"netbench_stats":1,"connections":%d,"messages":%d,"bytes_in":%d,"bytes_out":%d}`+"\n",
-		stats.connections.Load(), messages, stats.bytesIn.Load(), bytesOut)
+	fmt.Fprintf(os.Stderr, `{"netbench_stats":1,"connections":%d,"bytes_in":%d,"bytes_out":%d}`+"\n",
+		stats.connections.Load(), stats.bytesIn.Load(), stats.bytesOut.Load())
 }
 
 // connections tracks the open connections, so that the server can close
@@ -90,51 +84,23 @@ func serveConnection(conn *net.TCPConn, recvSize int, stats *serverStats) {
 		return
 	}
 
-	// Room for an unfinished message and one more read after it, so that the
-	// unfinished message is moved to the front only when the space after it
-	// is too small for a read, not before every read.
-	const maxMessage = headerSize + maxPayloadSize
-	var buf [2 * maxMessage]byte
-	// Read at most recvSize bytes, and never more than one largest message.
-	wanted := min(recvSize, maxMessage)
-	start, received := 0, 0
+	// Echo every byte read: read once, at most recvSize bytes, and write all
+	// of it back before the next read. TCPConn.Write writes the rest after a
+	// partial write itself.
+	buf := make([]byte, recvSize)
 	for {
-		for received-start >= headerSize {
-			header := buf[start : start+headerSize]
-			payloadSize := binary.BigEndian.Uint32(header[4:8])
-			if binary.BigEndian.Uint32(header[:4]) != messageMagic || payloadSize > maxPayloadSize {
-				return
-			}
-			size := headerSize + int(payloadSize)
-			if received-start < size {
-				break
-			}
-
-			// Keep pipelined responses in separate writes for benchmark fairness.
-			// TCPConn.Write handles partial socket writes internally.
-			written, err := conn.Write(buf[start : start+size])
+		count, err := conn.Read(buf)
+		if count > 0 {
+			stats.bytesIn.Add(uint64(count))
+			written, werr := conn.Write(buf[:count])
 			stats.bytesOut.Add(uint64(written))
-			if err != nil {
+			if werr != nil {
 				return
 			}
-			stats.messages.Add(1)
-			start += size
 		}
-
-		if start == received {
-			start, received = 0, 0
-		} else if len(buf)-received < wanted {
-			// The unfinished message is shorter than one largest message, so
-			// after the move the read and the rest of the message fit.
-			received = copy(buf[:], buf[start:received])
-			start = 0
-		}
-		count, err := conn.Read(buf[received : received+wanted])
-		stats.bytesIn.Add(uint64(count))
 		if err != nil {
 			return
 		}
-		received += count
 	}
 }
 

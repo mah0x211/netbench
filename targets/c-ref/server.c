@@ -18,15 +18,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define MAX_MESSAGE ((size_t)NBP_HDR_LEN + (size_t)NBP_MAX_PAYLOAD)
-/*
- * Room for an unfinished message and one more read after it, so that the
- * unfinished message is moved to the front only when the space after it is
- * too small for a read, not before every read.
- */
-#define BUFFER_CAPACITY (2 * MAX_MESSAGE)
 #define DEFAULT_RECV_SIZE 16384
-#define MAX_RECV_SIZE (1L << 30)
+/* One largest message; the buffer of each connection holds one read. */
+#define MAX_RECV_SIZE ((long)NBP_MAX_MESSAGE)
 #define EVENT_CAPACITY 256
 #define ACCEPT_LIMIT 64
 #define WAIT_TIMEOUT_MS 100
@@ -36,7 +30,6 @@ typedef struct connection connection_t;
 
 typedef struct {
     uint64_t connections;
-    uint64_t messages;
     uint64_t bytes_in;
     uint64_t bytes_out;
 } stats_t;
@@ -57,16 +50,10 @@ struct connection {
     connection_t *next;
     connection_t *dead_next;
 
-    /*
-     * buffer[start, received) holds bytes not yet handled. While
-     * response_len is nonzero, the message at buffer[start] is being echoed
-     * and response_sent of its bytes have been written.
-     */
-    size_t start;
+    /* buffer[sent, received) holds bytes read but not yet written back. */
+    size_t sent;
     size_t received;
-    size_t response_len;
-    size_t response_sent;
-    uint8_t buffer[BUFFER_CAPACITY];
+    uint8_t buffer[MAX_RECV_SIZE];
 };
 
 /*
@@ -318,112 +305,8 @@ free_dead_connections(connection_t *dead)
 }
 
 /*
- * Find the next complete message. Returns its size, 0 when the buffer holds
- * only part of one, or -1 when the header is invalid.
- */
-static long
-next_message(const connection_t *connection)
-{
-    size_t available = connection->received - connection->start;
-    size_t message_size;
-    nbp_hdr_t header;
-
-    if (available < NBP_HDR_LEN) {
-        return 0;
-    }
-    if (nbp_decode_hdr(connection->buffer + connection->start, &header) !=
-        NBP_OK) {
-        return -1;
-    }
-    message_size = (size_t)NBP_HDR_LEN + (size_t)header.len;
-    return available < message_size ? 0 : (long)message_size;
-}
-
-typedef enum {
-    IO_DONE,  /* the call transferred what was asked */
-    IO_SHORT, /* the call transferred less than was asked */
-    IO_WAIT,  /* the call failed with EAGAIN */
-    IO_CLOSE,
-} io_result_t;
-
-/* Write the rest of the current response with one write call. */
-static io_result_t
-write_response(connection_t *connection, stats_t *stats)
-{
-    for (;;) {
-        size_t remaining = connection->response_len - connection->response_sent;
-        ssize_t count = write(connection->fd,
-                              connection->buffer + connection->start +
-                                  connection->response_sent,
-                              remaining);
-
-        if (count > 0) {
-            stats->bytes_out += (uint64_t)count;
-            connection->response_sent += (size_t)count;
-            if (connection->response_sent < connection->response_len) {
-                return IO_SHORT;
-            }
-            connection->start += connection->response_len;
-            connection->response_len = 0;
-            connection->response_sent = 0;
-            return IO_DONE;
-        }
-        if (count < 0 && errno == EINTR && !stopping()) {
-            continue;
-        }
-        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return IO_WAIT;
-        }
-        return IO_CLOSE;
-    }
-}
-
-/*
- * Read at most recv_size bytes, and never more than one largest message, with
- * one read call.
- */
-static io_result_t
-read_more(connection_t *connection, size_t recv_size, stats_t *stats)
-{
-    size_t wanted = recv_size < MAX_MESSAGE ? recv_size : MAX_MESSAGE;
-
-    if (connection->start == connection->received) {
-        connection->start = 0;
-        connection->received = 0;
-    } else if (BUFFER_CAPACITY - connection->received < wanted) {
-        /* Move the unfinished message to the front to make room for the
-         * read; it is shorter than one largest message, so the read and the
-         * rest of the message then fit. */
-        memmove(connection->buffer, connection->buffer + connection->start,
-                connection->received - connection->start);
-        connection->received -= connection->start;
-        connection->start = 0;
-    }
-
-    for (;;) {
-        ssize_t count = read(connection->fd,
-                             connection->buffer + connection->received, wanted);
-
-        if (count > 0) {
-            stats->bytes_in += (uint64_t)count;
-            connection->received += (size_t)count;
-            return IO_DONE;
-        }
-        if (count < 0 && errno == EINTR && !stopping()) {
-            continue;
-        }
-        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return IO_WAIT;
-        }
-        return IO_CLOSE;
-    }
-}
-
-/*
- * Handle one message at a time, as a request/response server does: echo the
- * current message with one write, take the next complete message from the
- * buffer without reading again, and read only when no complete message is
- * left. Messages are never coalesced into one write.
+ * Echo every byte read: read once, at most recv_size bytes, and write all of
+ * it back before the next read.
  */
 static bool
 service_connection(ev_t *ev, connection_t *connection, unsigned events,
@@ -442,63 +325,56 @@ service_connection(ev_t *ev, connection_t *connection, unsigned events,
         connection->writable = true;
     }
 
+    /*
+     * Wait only when a call fails with EAGAIN, not after a short read or
+     * write: more data or room may have come in the meantime.
+     */
     while (!stopping()) {
-        if (connection->response_len != 0) {
-            io_result_t result;
+        ssize_t count;
 
+        if (connection->sent < connection->received) {
             if (!connection->writable) {
                 break;
             }
-            result = write_response(connection, stats);
-            if (result == IO_CLOSE) {
-                return false;
+            count = write(connection->fd, connection->buffer + connection->sent,
+                          connection->received - connection->sent);
+            if (count > 0) {
+                stats->bytes_out += (uint64_t)count;
+                connection->sent += (size_t)count;
+                continue;
             }
-            /* Wait only when the write fails with EAGAIN: after a short
-             * write the socket may have room again by the next call. */
-            if (result == IO_WAIT) {
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 connection->writable = false;
                 break;
             }
-            continue;
-        }
-
-        {
-            long message_size = next_message(connection);
-
-            if (message_size < 0) {
-                return false;
+        } else {
+            if (!connection->readable) {
+                break;
             }
-            if (message_size > 0) {
-                connection->response_len = (size_t)message_size;
-                connection->response_sent = 0;
-                stats->messages++;
+            count = read(connection->fd, connection->buffer, recv_size);
+            if (count > 0) {
+                stats->bytes_in += (uint64_t)count;
+                connection->sent = 0;
+                connection->received = (size_t)count;
                 continue;
             }
-        }
-
-        if (!connection->readable) {
-            break;
-        }
-        {
-            io_result_t result = read_more(connection, recv_size, stats);
-
-            if (result == IO_CLOSE) {
-                return false;
-            }
-            /* Wait only when the read fails with EAGAIN: data may have
-             * arrived while the earlier bytes were being handled, and
-             * reading it now saves a wait for the next report. */
-            if (result == IO_WAIT) {
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 connection->readable = false;
+                break;
             }
         }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        /* End of file or an error. */
+        return false;
     }
 
     if (edge_triggered) {
         return true;
     }
-    /* Do not read further while a response is waiting to be written. */
-    interest = connection->response_len != 0 ? EV_WRITE : EV_READ;
+    /* Do not read further while bytes are waiting to be written. */
+    interest = connection->sent < connection->received ? EV_WRITE : EV_READ;
     if (interest != connection->interest) {
         if (ev_mod(ev, connection->fd, interest) < 0) {
             return false;
@@ -802,26 +678,24 @@ parse_workers(const char *value)
 static void
 print_stats(uint64_t connections, const worker_t *workers, long worker_count)
 {
-    stats_t total = {connections, 0, 0, 0};
+    stats_t total = {connections, 0, 0};
     long i;
 
     for (i = 0; i < worker_count; i++) {
-        total.messages += workers[i].stats.messages;
         total.bytes_in += workers[i].stats.bytes_in;
         total.bytes_out += workers[i].stats.bytes_out;
     }
     fprintf(stderr,
             "{\"netbench_stats\":1,\"connections\":%" PRIu64
-            ",\"messages\":%" PRIu64 ",\"bytes_in\":%" PRIu64
-            ",\"bytes_out\":%" PRIu64 ",\"workers\":[",
-            total.connections, total.messages, total.bytes_in,
-            total.bytes_out);
+            ",\"bytes_in\":%" PRIu64 ",\"bytes_out\":%" PRIu64
+            ",\"workers\":[",
+            total.connections, total.bytes_in, total.bytes_out);
     for (i = 0; i < worker_count; i++) {
         fprintf(stderr,
                 "%s{\"enqueued\":%" PRIu64 ",\"dequeued\":%" PRIu64
-                ",\"closed\":%" PRIu64 ",\"messages\":%" PRIu64 "}",
+                ",\"closed\":%" PRIu64 ",\"bytes_in\":%" PRIu64 "}",
                 i == 0 ? "" : ",", workers[i].enqueued, workers[i].dequeued,
-                workers[i].closed, workers[i].stats.messages);
+                workers[i].closed, workers[i].stats.bytes_in);
     }
     fprintf(stderr, "]}\n");
 }

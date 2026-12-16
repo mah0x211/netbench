@@ -123,7 +123,7 @@ report_metadata(run_t *run, int send_buffer, int receive_buffer)
                   ",\"size\":%u,\"conns\":%u,\"window\":%" PRIu64
                   ",\"warmup\":%.9g,\"duration\":%.9g,\"interval\":%.9g,"
                   "\"timeout\":%.9g,\"validate\":",
-                  run->config.payload_size, run->config.connections,
+                  (unsigned)run->message_size, run->config.connections,
                   run->config.window, run->config.warmup_s,
                   run->config.duration_s, run->config.interval_s,
                   run->config.timeout_s);

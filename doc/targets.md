@@ -63,8 +63,8 @@ killed when the measurement ends. Without a cgroup (macOS, or `--cgroup none`)
 only the processes that stay in the server's process group are found, and only
 the main process's CPU time is counted.
 
-The runner also sets `NETBENCH_RECV_SIZE`, described under request handling.
-A target uses 16384 when it is unset.
+The runner also sets `NETBENCH_RECV_SIZE`, an integer from 1 to 65536 that is
+described under request handling. A target uses 16384 when it is unset.
 
 The runner sets `NETBENCH_WORKERS` to the number of workers the target must
 handle connections with, an integer from 1; a target uses 1 when it is unset.
@@ -81,21 +81,21 @@ readiness is not established within ten seconds, the runner aborts that target.
 
 ## Request handling
 
-Targets model a request/response application server, which reads into a
-bounded buffer and answers each request before taking the next. Every target
-must:
+Targets are plain echo servers, so that what differs between targets is the
+runtime and its network library, not the application. Every target runs this
+loop on each connection:
 
-- request at most `NETBENCH_RECV_SIZE` bytes in one read call, and read a
-  message larger than that with several calls;
-- handle one message at a time: when the bytes already read hold another
-  complete message, handle it without reading again, and read only when no
-  complete message is left; and
-- start each response with one write call that passes the header and the
-  payload together, from one buffer or with `writev`. Call again only for what
-  that call did not write: the rest after a partial write, or the whole
-  response after a call that wrote nothing (`EAGAIN`, `EINTR`). Never combine
-  responses to several messages in one write, and do not handle the next
-  message until the current response has been written.
+```
+loop:
+    read once, at most NETBENCH_RECV_SIZE bytes
+    close the connection at end of file or on an error
+    write back every byte read
+```
+
+A target does not interpret the bytes it echoes: the netbench header is there
+for the generator, which finds the message boundaries and checks the replies.
+A write that writes only part of its bytes is followed by a write of the rest,
+and the next read comes only after every byte of the last one is written.
 
 A call here is a call to the socket API the target uses, such as `write` in C
 or `Conn.Write` in Go. A runtime may retry inside such a call; that is still
@@ -103,27 +103,8 @@ one call.
 
 The target's own code waits for the next readiness event only after a read
 or a write fails with `EAGAIN`, not after a short read or write: data may have
-arrived while the earlier bytes were handled. What a runtime does inside one
-call of its socket API is part of what is measured.
-
-Every target runs the same echo loop on each connection, so that what differs
-between targets is the runtime and its network library, not the application:
-
-```
-buffer: the bytes read but not yet handled
-loop:
-    while the buffer holds a complete message:
-        send the message with one call
-        move past it
-    read once, at most NETBENCH_RECV_SIZE bytes, after the bytes left
-    close the connection at end of file or on an error
-```
-
-The buffer has room for an unfinished message and one read after it, and the
-unfinished message is moved to the front only when the space after it is too
-small for the next read. Where strings cannot be changed in place, as in Lua,
-the rest and the new bytes are joined instead. Where the runtime reports reads
-through callbacks or an event loop, as in C and Node, the same steps run there.
+arrived in the meantime. What a runtime does inside one call of its socket API
+is part of what is measured.
 
 ## Fairness rules
 
@@ -133,7 +114,7 @@ Unless declared in `<name>_NOTES`, every target must:
 - enable `TCP_NODELAY` on accepted sockets;
 - retain the default socket buffer sizes;
 - use the runtime's ordinary socket API; and
-- read a complete payload before echoing it, without `splice`, `sendfile`, or
+- echo the bytes through its own buffer, without `splice`, `sendfile`, or
   equivalent zero-copy echo shortcuts.
 
 Every deviation from these rules must be stated in `<name>_NOTES`.
@@ -155,19 +136,19 @@ them must, when `NETBENCH_STATS=1`, print exactly one JSON line to standard
 error as it exits:
 
 ```json
-{"netbench_stats":1,"connections":N,"messages":N,"bytes_in":N,"bytes_out":N}
+{"netbench_stats":1,"connections":N,"bytes_in":N,"bytes_out":N}
 ```
 
 A target may add a `workers` key: an array with one object per worker, in
 worker order, each with the connections queued for the worker, those it took
-from its queue, those it closed while running, and the messages it handled:
+from its queue, those it closed while running, and the bytes it read:
 
 ```json
-"workers":[{"enqueued":N,"dequeued":N,"closed":N,"messages":N}]
+"workers":[{"enqueued":N,"dequeued":N,"closed":N,"bytes_in":N}]
 ```
 
 The array has `NETBENCH_WORKERS` entries, `enqueued` equals `dequeued` in
-each, `closed` is at most `dequeued`, and the `messages` sum to the total.
+each, `closed` is at most `dequeued`, and the `bytes_in` sum to the total.
 A target whose workers take connections without a queue, for example from a
 shared listening socket, counts each connection it accepts as both queued and
 taken.
