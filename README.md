@@ -35,8 +35,9 @@ python3 runner/netbench.py report results/<timestamp>
 `netbench.py run` measures every combination of target variant, mode, message
 size, connection count and server worker count (`--workers`). Defaults: mode
 `rr`, message sizes 64, 1024, 16384 and 65536 bytes (header included), 1, 16
-and 256 connections, one worker, 2 s warmup, 3 s measurement and 5 repetitions;
-add `--modes rr,stream` to include `stream`, which uses one connection. The
+and 256 connections, one worker, 2 s warmup and one run per measurement, which
+ends once its throughput is precise enough (see below); add
+`--modes rr,stream` to include `stream`, which uses one connection. The
 generator starts at most one thread per connection and divides the connections
 among its threads. The requested thread count defaults to one per CPU in
 `--gen-cpu`, or one if no list is given. `--gen-threads` overrides that
@@ -108,14 +109,39 @@ many bytes each read, so the report shows how unevenly a target spreads its
 load. Worker scaling is measured on Linux; macOS gives no CPU pinning or
 server CPU time.
 
-Each measurement starts a fresh server, and the order of measurements is
-shuffled in every repetition so that drift over time does not favour one
-target. The report shows, for throughput, server CPU time per message,
-latencies and the generator's utilisation, the mean of the valid
-repetitions with the half-width of its 95 % confidence interval, and marks
-rows whose throughput or cost interval is wider than ±2.5 %
-(`report --ci-target`) so that they can be measured again with more
-repetitions.
+Each measurement starts a fresh server, and one run per measurement is
+enough. On the benchmark VM the throughput of a fresh server differed between
+starts by about 0.2 %, while within one run the host moved between states
+lasting seconds to minutes that changed the throughput of the reference server
+by about 3 %, from outside the server process. So `nbgen` treats the throughput
+of each 0.5 s interval (`--interval`) as one sample, and ends the measurement
+once at least 15 intervals (`--samples`) give a mean whose 95 % confidence
+interval (`--confidence`) is narrower than 5 % of the mean (`--rciw`). It ends
+at the next interval boundary, so that the server's CPU time covers exactly
+the measured window. Intervals rather than messages are the samples because
+consecutive messages share the state of the host and are not independent.
+Fifteen samples keep the chance of underestimating the spread by a factor of
+1.5 or more, and so of stopping too early, below 5 %; interval throughput
+varied by at most 3.9 % on the VM, for which about 10 samples reach the 5 %
+width. A run whose interval is still wider after 31 s (`--max-duration`),
+enough for intervals that vary by 10 %, ends anyway and is marked as not
+converged. A measurement thus takes about 10 s with its warmup.
+
+The report gives the throughput with half the width of its run's confidence
+interval, the server's CPU time per message, and round-trip latencies as the
+mean, the median, the share of outliers beyond Tukey's fences, and the mean and
+median without the outliers. A state of the host moves the mean latency and the
+tail but barely the median or the trimmed values, so those are the ones to
+compare targets by; p99 appears only among the diagnostics. The share of
+outliers depends on the shape of each target's distribution: where the middle
+half of the round trips lies within a microsecond, an ordinary second mode
+already falls outside the fences. It compares runs of the same target, where a
+higher share marks a state of the host, not one target with another. With
+`--repeat` above 1, the order of measurements is shuffled in every repetition
+so that drift over time does not favour one target, and the report gives the
+mean over runs with the half-width of its 95 % confidence interval, marking
+rows wider than ±2.5 % (`report --ci-target`). Rows with a run that reached the
+time limit are marked as well.
 
 A measurement is invalid when the generator fails, the server exits or does not
 stop on `SIGTERM`, a process the server started outlives it, or a server that
