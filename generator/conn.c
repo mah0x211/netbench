@@ -167,7 +167,7 @@ connection_write(connection_t *connection)
         attempt_ns = monotonic_ns();
         if (offset == 0 && !request->preflight &&
             (attempt_ns < run->warmup_start_ns ||
-             attempt_ns >= run->measurement_end_ns)) {
+             attempt_ns >= run_measurement_end(run))) {
             /* Leave the unsent request for the drain transition to discard. */
             break;
         }
@@ -192,7 +192,7 @@ connection_write(connection_t *connection)
         if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (!request->preflight &&
                 attempt_ns >= run->measurement_start_ns &&
-                attempt_ns < run->measurement_end_ns) {
+                attempt_ns < run_measurement_end(run)) {
                 worker->eagain_writes++;
             }
             break;

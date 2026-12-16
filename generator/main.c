@@ -1,6 +1,7 @@
 #include "nbgen.h"
 
 #include "nbp.h"
+#include "stop.h"
 
 #include <errno.h>
 #include <getopt.h>
@@ -20,8 +21,9 @@ usage(FILE *stream)
         "usage: nbgen --host H --port P --mode stream|rr --size BYTES "
         "--conns N\n"
         "             [--window BYTES] [--warmup SEC] [--duration SEC]\n"
-        "             [--interval SEC] [--timeout SEC] "
-        "[--validate full|header]\n"
+        "             [--interval SEC] [--rciw R] [--confidence C] "
+        "[--samples N]\n"
+        "             [--timeout SEC] [--validate full|header]\n"
         "             [--threads N] [--no-busy-poll] [--label TEXT] [--out FILE]\n"
         "             [--cpu-file PATH]\n");
 }
@@ -67,6 +69,25 @@ parse_seconds(const char *text, bool allow_zero, double *value)
 }
 
 static int
+parse_fraction(const char *text, double *value)
+{
+    char *end = NULL;
+    double parsed;
+
+    if (text[0] == '\0') {
+        return -1;
+    }
+    errno = 0;
+    parsed = strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0' || !isfinite(parsed) ||
+        parsed < 0.0 || parsed >= 1.0) {
+        return -1;
+    }
+    *value = parsed;
+    return 0;
+}
+
+static int
 parse_arguments(int argc, char **argv, config_t *config)
 {
     enum {
@@ -80,6 +101,9 @@ parse_arguments(int argc, char **argv, config_t *config)
         OPT_WARMUP,
         OPT_DURATION,
         OPT_INTERVAL,
+        OPT_RCIW,
+        OPT_CONFIDENCE,
+        OPT_SAMPLES,
         OPT_TIMEOUT,
         OPT_VALIDATE,
         OPT_NO_BUSY_POLL,
@@ -98,6 +122,9 @@ parse_arguments(int argc, char **argv, config_t *config)
         {"warmup", required_argument, NULL, OPT_WARMUP},
         {"duration", required_argument, NULL, OPT_DURATION},
         {"interval", required_argument, NULL, OPT_INTERVAL},
+        {"rciw", required_argument, NULL, OPT_RCIW},
+        {"confidence", required_argument, NULL, OPT_CONFIDENCE},
+        {"samples", required_argument, NULL, OPT_SAMPLES},
         {"timeout", required_argument, NULL, OPT_TIMEOUT},
         {"validate", required_argument, NULL, OPT_VALIDATE},
         {"no-busy-poll", no_argument, NULL, OPT_NO_BUSY_POLL},
@@ -120,6 +147,8 @@ parse_arguments(int argc, char **argv, config_t *config)
         .warmup_s = 10.0,
         .duration_s = 30.0,
         .interval_s = 1.0,
+        .confidence = 0.95,
+        .samples = 15,
         .timeout_s = 10.0,
         .validate = VALIDATE_HEADER,
         .busy_poll = true
@@ -189,6 +218,23 @@ parse_arguments(int argc, char **argv, config_t *config)
             break;
         case OPT_INTERVAL:
             if (parse_seconds(optarg, false, &config->interval_s) != 0) {
+                return -1;
+            }
+            break;
+        case OPT_RCIW:
+            if (parse_fraction(optarg, &config->rciw) != 0) {
+                return -1;
+            }
+            break;
+        case OPT_CONFIDENCE:
+            if (parse_fraction(optarg, &config->confidence) != 0 ||
+                !stop_confidence_supported(config->confidence)) {
+                return -1;
+            }
+            break;
+        case OPT_SAMPLES:
+            /* One sample has no variance to estimate. */
+            if (parse_u64(optarg, 2, NBGEN_MAX_HISTOGRAMS, &config->samples) != 0) {
                 return -1;
             }
             break;
@@ -409,6 +455,97 @@ write_metadata(run_t *run)
     return flush_output(run);
 }
 
+/* Sleeps in slices so that a failing worker does not keep the coordinator
+ * from returning for up to a whole interval. */
+static void
+sleep_until(const run_t *run, uint64_t deadline_ns)
+{
+    const uint64_t slice_ns = UINT64_C(100000000);
+    uint64_t now_ns;
+
+    while (!run_failed(run) && (now_ns = monotonic_ns()) < deadline_ns) {
+        uint64_t delta = deadline_ns - now_ns < slice_ns ?
+            deadline_ns - now_ns : slice_ns;
+        struct timespec pause = {
+            .tv_sec = (time_t)(delta / UINT64_C(1000000000)),
+            .tv_nsec = (long)(delta % UINT64_C(1000000000))
+        };
+
+        (void)nanosleep(&pause, NULL);
+    }
+}
+
+static uint64_t
+closed_intervals(const run_t *run)
+{
+    uint64_t closed = UINT64_MAX;
+    uint32_t i;
+
+    for (i = 0; i < run->thread_count; i++) {
+        uint64_t value = atomic_load_explicit(
+            &run->workers[i]->closed_intervals, memory_order_acquire);
+
+        if (value < closed) {
+            closed = value;
+        }
+    }
+    return closed;
+}
+
+/*
+ * Add each interval's throughput as a sample once every worker has closed
+ * the interval. When the samples are enough, end the window at the next
+ * interval boundary rather than at the one just passed: worker 0 reads the
+ * server's CPU time when it crosses the end, which must lie ahead of it.
+ */
+static void
+watch_measurement(run_t *run)
+{
+    const uint64_t poll_ns = UINT64_C(1000000);
+    double interval_s = (double)run->interval_ns / 1000000000.0;
+    uint64_t end = run_measurement_end(run);
+    stop_stats_t stats = {0};
+    uint64_t index;
+
+    for (index = 0; !run_failed(run); index++) {
+        uint64_t closes_ns = add_ns(run->measurement_start_ns,
+                                    (index + 1) * run->interval_ns);
+        uint64_t messages = 0;
+        uint64_t now_ns;
+        uint64_t boundary;
+        uint32_t i;
+
+        if (closes_ns >= end) {
+            return;
+        }
+        sleep_until(run, add_ns(closes_ns, poll_ns));
+        while (!run_failed(run) && closed_intervals(run) <= index) {
+            sleep_until(run, add_ns(monotonic_ns(), poll_ns));
+        }
+        if (run_failed(run)) {
+            return;
+        }
+        for (i = 0; i < run->thread_count; i++) {
+            messages += run->workers[i]->intervals[index].messages;
+        }
+        stop_stats_add(&stats, (double)messages / interval_s);
+        if (stats.count < run->config.samples ||
+            !(stop_rciw(&stats, run->config.confidence) < run->config.rciw)) {
+            continue;
+        }
+        now_ns = monotonic_ns();
+        boundary = add_ns(run->measurement_start_ns,
+                          ((now_ns - run->measurement_start_ns) /
+                           run->interval_ns + 1) * run->interval_ns);
+        if (boundary < end) {
+            atomic_store_explicit(&run->measurement_end_ns, boundary,
+                                  memory_order_relaxed);
+        }
+        run->stop_reason = STOP_RCIW;
+        return;
+    }
+}
+
 static void
 coordinate_run(run_t *run)
 {
@@ -423,12 +560,15 @@ coordinate_run(run_t *run)
     run->warmup_start_ns = monotonic_ns();
     run->measurement_start_ns = add_ns(run->warmup_start_ns,
                                        seconds_to_ns(run->config.warmup_s));
-    run->measurement_end_ns = add_ns(run->measurement_start_ns,
-                                     run->duration_ns);
-    run->drain_deadline_ns = add_ns(run->measurement_end_ns,
-                                   UINT64_C(5000000000));
+    atomic_store_explicit(&run->measurement_end_ns,
+                          add_ns(run->measurement_start_ns, run->duration_ns),
+                          memory_order_relaxed);
+    run->stop_reason = run->config.rciw > 0.0 ? STOP_MAX_DURATION : STOP_FIXED;
     /* Worker 0 now owns phase output until the coordinator joins all workers. */
     release_workers(run, PHASE_WARMUP);
+    if (run->config.rciw > 0.0) {
+        watch_measurement(run);
+    }
 }
 
 static uint32_t
@@ -529,6 +669,11 @@ main(int argc, char **argv)
         (void)fprintf(stderr, "nbgen: --threads, --duration and --interval "
                       "give more than %d interval histograms\n",
                       NBGEN_MAX_HISTOGRAMS);
+        return 2;
+    }
+    if (run.config.rciw > 0.0 && run.config.samples > run.interval_count) {
+        (void)fprintf(stderr, "nbgen: --samples exceeds the intervals in "
+                      "--duration\n");
         return 2;
     }
     run.timeout_ns = seconds_to_ns(run.config.timeout_s);
